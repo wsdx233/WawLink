@@ -4,14 +4,13 @@ import dev.wawlink.protocol.*
 import dev.wawlink.runtime.ContainerConfig
 import dev.wawlink.runtime.ContainerInfo
 import dev.wawlink.runtime.ContainerRuntime
+import dev.wawlink.runtime.ProcessAdmissionIdentity
 import dev.wawlink.runtime.prepareContainerFeatureSupport
 import dev.wawlink.runtime.wasInterrupted
 import dev.wawlink.runtime.containerHome
 import dev.wawlink.runtime.withContainerFileOperation
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
-import java.nio.charset.CodingErrorAction
+import java.io.RandomAccessFile
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -22,6 +21,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import java.util.logging.Logger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
@@ -46,6 +47,7 @@ internal const val OMP_REPAIR_BUSY = "OMP 正在安装或修复，请等待完�
 /** Owns its RPC children; idle model previews share a native management bridge, not a chat process. */
 class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private val resolvConf: StateFlow<String?>? = null) : AutoCloseable {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val diagnostics = Logger.getLogger("WawLink.OMP")
     @Volatile internal var rpcTiming = OmpRpcTiming()
     private val sessions = LinkedHashMap<String, OmpSession>()
     private val providerRepositories = LinkedHashMap<String, OmpProviderRepository>()
@@ -146,6 +148,18 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
         return requireNotNull(sessions[id]) { "会话尚未打开：$id" }.explorer
     }
 
+    suspend fun readArchivedRecord(sessionId: String, record: ArchivedRecordItem, relativeOffset: Long, maxBytes: Int): ByteArray =
+        openedSession(sessionId).readArchivedRecord(record, relativeOffset, maxBytes)
+
+    suspend fun exportArchivedRecord(sessionId: String, record: ArchivedRecordItem, write: suspend (ByteArray, Int) -> Unit) =
+        openedSession(sessionId).exportArchivedRecord(record, write)
+
+    @Synchronized
+    private fun openedSession(id: String): OmpSession {
+        check(!closed) { "进程池已关闭" }
+        return checkNotNull(sessions[id]) { "会话尚未打开" }
+    }
+
     /** Adopt a native independent fork into this application's owned session directory. */
     suspend fun adoptFork(sourceId: String, newId: String, guestSessionFile: String, title: String): AgentSessionController = withContext(Dispatchers.IO) {
         require(sourceId != newId) { "分支必须使用新的会话 ID" }
@@ -190,8 +204,7 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
             if (sourceFiles.stat(sourceDirectory) != null) copyOwnedTree(sourceFiles, sourceDirectory, destinationFiles, destination)
             val history = newestHistory(destinationFiles, destination)
             if (history != null) destinationFiles.rewriteHistory(history, destinationWorkspace, title, UUID.randomUUID().toString(), source.sessionFile)
-            val sourceJournal = journalFile(sourceId)
-            if (sourceJournal.exists()) sourceJournal.copyTo(journalFile(newId).also { it.parentFile.mkdirs() }, overwrite = false)
+            source.copyJournalTo(newId)
             writeMetadata(newId, containerId, destinationWorkspace, title, history)
             session(newId, containerId, destinationWorkspace, title, autoApprove = source.state.value.autoApprove)
         }
@@ -244,7 +257,7 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
             removed
         }
         ownedBridges.forEach { it.close() }
-        for (file in listOf(journalFile(id), metadataFile(id))) check(!file.exists() || file.delete()) { "无法删除会话记录：${file.name}" }
+        for (file in listOf(journalFile(id), payloadFile(id), metadataFile(id))) check(!file.exists() || file.delete()) { "无法删除会话记录：${file.name}" }
     }
 
     /** Releases a child but intentionally preserves its durable session for later resume. */
@@ -344,6 +357,7 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
     private fun guestSessionDirectory(containerId: String, id: String) = "${guestAgentDirectory(containerId)}/wawlink/sessions/${safeId(id)}"
     private fun metadataFile(id: String) = File(dataDir, "omp-sessions/${safeId(id)}.json")
     private fun journalFile(id: String) = File(dataDir, "omp-sessions/${safeId(id)}.jsonl")
+    private fun payloadFile(id: String) = File(dataDir, "omp-sessions/${safeId(id)}.payload")
 
     private fun writeMetadata(id: String, containerId: String, workspace: String, title: String, sessionFile: String?) {
         atomicWrite(metadataFile(id), buildJsonObject {
@@ -407,6 +421,11 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
         @Volatile var intentional = false
         @Volatile var nativeReady = false
         @Volatile var terminalFailure: Throwable? = null
+        @Volatile var identity: ProcessAdmissionIdentity? = null
+        val stderrBytes = AtomicLong()
+        @Volatile var phase = "等待 ready"
+        @Volatile var lastEventMillis = System.currentTimeMillis()
+        @Volatile var localWriteTimeout = false
     }
 
     private inner class OmpSession(val id: String, val containerId: String, val workspace: String, title: String, initialAutoApprove: Boolean) : AgentSessionController {
@@ -422,7 +441,9 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
         private val requests = LinkedHashMap<String, JsonObject>()
         private val answeringApprovals = HashSet<String>()
         private val loadingSlashCommands = AtomicBoolean()
-        private val eventJournal = journalFile(id)
+        private val journal = OmpSessionJournal(journalFile(id), payloadFile(id))
+        private val detailRecords = LinkedHashMap<String, ArchivedRecordItem>()
+        @Volatile private var needsNativeRecovery = false
         private val reducer = OmpEventReducer(ChatSessionUiState(id = id, title = title, workspace = workspace, autoApprove = initialAutoApprove, modelLoading = true))
         private val presentationLock = Any()
         private val outgoingPrompts = LinkedHashMap<String, OutgoingPrompt>()
@@ -431,7 +452,9 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
         private var historyReady = false
         private val mutableState: MutableStateFlow<ChatSessionUiState>
         override val state: StateFlow<ChatSessionUiState>
-        @Volatile private var process: Process? = null
+        private val ownedProcess = AtomicReference<Process?>()
+        private val process: Process?
+            get() = ownedProcess.get()?.takeIf { activeAttempt?.let { !it.intentional && it.terminalFailure == null } == true }
         @Volatile private var activeAttempt: ChatAttempt? = null
         @Volatile private var repairing = false
         @Volatile private var parkRequested = false
@@ -462,7 +485,13 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                 originalTexts = { records -> stateMutex.withLock { reducer.nativeUserText(records) } },
                 messageForChatItem = { chatId -> stateMutex.withLock { reducer.nativeMessageForFeedItem(chatId) } },
                 prepareAttachments = { text, attachments, childWorkspace -> prepareAttachments(text, attachments, childWorkspace) },
-                files = { childWorkspace, path -> workspaceFiles(childWorkspace, path) })
+                files = { childWorkspace, path -> workspaceFiles(childWorkspace, path) },
+                nativeEntryIdForChatItem = { item -> stateMutex.withLock { reducer.nativeEntryIdForFeedItem(item) } },
+                chatItemIdForNativeEntry = { entry -> stateMutex.withLock { reducer.nativeFeedItemForEntry(entry) } },
+                archiveHistoryDetail = { detail -> stateMutex.withLock {
+                    checkNotNull(detailRecords[detail.string("artifact")]) { "历史详情记录已失效，请重新读取" }
+                } },
+                transferChildSnapshot = { parameters, consume -> explorerRequest("explorer_agent_snapshot", parameters, consume) })
         }
 
         private fun currentContainerStopGeneration(): Long = runtime.containers.value.firstOrNull { it.config.id == containerId }?.stopGeneration
@@ -492,8 +521,7 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                                 attempt.intentional = true
                                 attempt.ready.completeExceptionally(OmpProcessStoppedException())
                                 attempt.pending.values.forEach { it.completeExceptionally(OmpProcessStoppedException()) }
-                                process?.let(::stopProcess)
-                                park(attempt)
+                                park(attempt, force = true)
                             }
                             stateMutex.withLock {
                                 if (activeAttempt === attempt && (attempt == null || interrupted(attempt))) {
@@ -508,6 +536,7 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                 try {
                     stateMutex.withLock {
                         val lastRecordedAt = replayJournal()
+                        needsNativeRecovery = needsNativeRecovery || reducer.state.isRunning || storageFailure != null
                         if (!hasExecutionPreference) recordLocal(buildJsonObject { put("action", "auto"); put("enabled", initialAutoApprove) })
                         // No child from a previous host lifetime is owned by this controller.
                         reducer.update { it.copy(id = id, title = title, workspace = workspace,
@@ -1095,7 +1124,7 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
             } finally { cleanupManagementFiles(files, requestFile, responseFile) }
         }
 
-        private suspend fun explorerRequest(op: String, parameters: JsonObject): JsonObject {
+        private suspend fun explorerRequest(op: String, parameters: JsonObject, childSnapshot: ((OmpChildSnapshot) -> Unit)? = null): JsonObject {
             val containerGeneration = currentContainerStopGeneration()
             val operationFiles = files(containerId).session(containerGeneration)
             // Startup alone is serialized with prompt admission; side-channel responses must not
@@ -1112,39 +1141,239 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                 }
             }
             val attempt = activeAttempt ?: error("OMP 进程未启动")
-            if (interrupted(attempt) || runtime.wasInterrupted(containerId, containerGeneration)) throw OmpProcessStoppedException()
+            if (runtime.wasInterrupted(containerId, containerGeneration)) throw OmpProcessStoppedException()
+            return requestExplorer(attempt, op, parameters, childSnapshot)
+        }
+
+        private fun checkCurrent(attempt: ChatAttempt) {
+            if (activeAttempt !== attempt || interrupted(attempt) || disposed) throw OmpProcessStoppedException()
+        }
+
+        private suspend fun requestExplorer(attempt: ChatAttempt, op: String, parameters: JsonObject,
+                                            childSnapshot: ((OmpChildSnapshot) -> Unit)? = null): JsonObject {
+            checkCurrent(attempt)
+            parameters["instance"]?.let {
+                if (it != JsonPrimitive(attempt.managementInstance)) throw OmpProcessStoppedException()
+            }
             val requestId = UUID.randomUUID().toString()
             val files = attempt.files
             val directory = "${guestSessionDirectory(containerId, id)}/management"
             val requestFile = "$directory/request-$requestId.json"
             val responseFile = "$directory/response-$requestId.json"
+            val kind = when (op) {
+                "explorer_history_replay" -> OmpHistoryArtifactKind.BRANCH
+                "explorer_history_compaction" -> OmpHistoryArtifactKind.COMPACTION
+                "explorer_history_detail" -> OmpHistoryArtifactKind.DETAIL
+                else -> null
+            }
+            val artifact = if (childSnapshot != null) "child-$requestId.json" else "history-$requestId.jsonl"
             try {
                 files.writeText(requestFile, buildJsonObject {
                     parameters.forEach { (key, value) -> put(key, value) }
                     put("id", requestId); put("op", op)
                     put("instance", attempt.managementInstance)
-                    put("sessionId", (explorer.history.value.sessionId.takeIf { it.isNotBlank() }
+                    put("sessionId", parameters["sessionId"] ?: (explorer.history.value.sessionId.takeIf { it.isNotBlank() }
                         ?: explorer.hub.value.mainSessionId.takeIf { it.isNotBlank() })?.let(::JsonPrimitive) ?: JsonNull)
                 }.toString(), createOnly = true)
                 val response = awaitManagementResponse(attempt, directory, requestId, if (op == "explorer_navigate") 600_000 else 180_000)
-                if (activeAttempt !== attempt || interrupted(attempt)) throw OmpProcessStoppedException()
+                checkCurrent(attempt)
                 check(response.string("instance") == attempt.managementInstance) { "OMP 会话管理响应实例不匹配" }
                 check(response["success"]?.jsonPrimitive?.booleanOrNull == true) { response.string("error", "原生会话操作失败") }
+                if (childSnapshot != null) {
+                    if (response["artifact"] == null) childSnapshot(OmpChildSnapshot(response))
+                    else {
+                        check(response.string("artifact") == artifact && response["instanceKey"] == parameters["instanceKey"]) {
+                            "子代理快照请求不匹配"
+                        }
+                        withContext(Dispatchers.IO) {
+                            val temporary = journal.temporary()
+                            try {
+                                temporary.outputStream().buffered().use { output ->
+                                    check(files.copyTo("$directory/$artifact", output)) { "子代理快照缺失" }
+                                }
+                                val context = currentCoroutineContext()
+                                val current = { context.ensureActive(); checkCurrent(attempt) }
+                                val snapshot = OmpChildSnapshot.open(temporary, response, current) { span, title ->
+                                    archiveItem(journal.archive(temporary, span), ArchivedRecordSource.PAYLOAD, title)
+                                }
+                                stateMutex.withLock { current(); childSnapshot(snapshot) }
+                            } finally { temporary.delete() }
+                        }
+                    }
+                }
+                if (kind != null && (kind != OmpHistoryArtifactKind.DETAIL || response["artifact"] != null)) {
+                    check(response.string("artifact") == artifact) { "原生历史快照请求不匹配" }
+                    parameters["sessionId"]?.takeUnless { it == JsonNull }?.let { check(it == response["sessionId"]) }
+                    parameters["leafId"]?.let { check(it == response["leafId"]) }
+                    if (kind == OmpHistoryArtifactKind.DETAIL) {
+                        check(parameters["entryId"] == response["entryId"] && parameters["version"] == response["version"])
+                    }
+                    importHistoryArtifact(attempt, "$directory/$artifact", response, kind)
+                }
                 return response
-            } finally { cleanupManagementFiles(files, requestFile, responseFile) }
+            } finally {
+                cleanupManagementFiles(files, requestFile, responseFile)
+                if (kind != null || childSnapshot != null) withContext(NonCancellable) { runCatching { files.delete("$directory/$artifact") } }
+            }
         }
 
         private suspend fun synchronizeNativeHistory(history: JsonObject) {
-            stateMutex.withLock {
-                recordLocal(buildJsonObject {
-                    put("action", "native_branch"); put("entries", history["entries"] ?: JsonArray(emptyList()))
-                    put("leafId", history["leafId"] ?: JsonNull)
-                })
-                requests.clear()
+            val attempt = activeAttempt ?: throw OmpProcessStoppedException()
+            replayNativeBranch(attempt, buildJsonObject {
+                for (key in listOf("instance", "sessionId", "leafId")) put(key, history.getValue(key))
+            })
+            command("get_session_stats", expectedAttempt = attempt)
+        }
+
+        private suspend fun replayNativeBranch(attempt: ChatAttempt, position: JsonObject) {
+            requestExplorer(attempt, "explorer_history_replay", position)
+            command("get_state", expectedAttempt = attempt)
+        }
+
+        private suspend fun importHistoryArtifact(attempt: ChatAttempt, path: String, response: JsonObject, kind: OmpHistoryArtifactKind) = withContext(Dispatchers.IO) {
+            val temporary = journal.temporary()
+            try {
+                temporary.outputStream().buffered().use { output ->
+                    check(attempt.files.copyTo(path, output)) { "原生历史快照缺失" }
+                }
+                val span = OmpByteRange(0, temporary.length())
+                val context = currentCoroutineContext()
+                val current = { context.ensureActive(); checkCurrent(attempt) }
+                var detail: Pair<JsonObject, OmpByteRange>? = null
+                readOmpHistoryArtifact(temporary, span, response, kind, current) { metadata, payload ->
+                    if (kind == OmpHistoryArtifactKind.DETAIL) detail = metadata to checkNotNull(payload)
+                }
+                stateMutex.withLock {
+                    current()
+                    if (kind == OmpHistoryArtifactKind.DETAIL) {
+                        val (metadata, payload) = checkNotNull(detail)
+                        val archived = journal.archive(temporary, payload)
+                        val key = response.string("artifact")
+                        detailRecords[key] = archiveItem(archived, ArchivedRecordSource.PAYLOAD, metadata.string("title", "历史原始记录"), key)
+                        while (detailRecords.size > 64) detailRecords.remove(detailRecords.keys.first())
+                    } else {
+                        val archived = journal.archive(temporary, span)
+                        current()
+                        recordLocal(buildJsonObject {
+                            put("action", "native_artifact"); put("kind", kind.name)
+                            put("descriptor", JsonObject(response.filterKeys { it in setOf("sessionId", "leafId", "instance", "entryCount") }))
+                            put("offset", archived.offset); put("byteLength", archived.length)
+                        })
+                        if (kind == OmpHistoryArtifactKind.BRANCH) {
+                            needsNativeRecovery = false
+                            requests.clear()
+                        }
+                    }
+                }
+            } finally { temporary.delete() }
+        }
+
+        private fun restoreArtifact(frame: JsonObject) {
+            val descriptor = frame.getValue("descriptor").jsonObject
+            val kind = OmpHistoryArtifactKind.valueOf(frame.string("kind"))
+            check(kind != OmpHistoryArtifactKind.DETAIL)
+            val span = frame.archivedSpan()
+            val leafId = descriptor["leafId"]?.jsonPrimitive?.contentOrNull
+            val file = journal.payloads
+            if (kind == OmpHistoryArtifactKind.COMPACTION) {
+                val entries = ArrayList<JsonObject>()
+                readOmpHistoryArtifact(file, span, descriptor, kind) { metadata, _ -> entries.add(metadata) }
+                reducer.updateNativeCompaction(entries, leafId)
+                return
             }
-            command("get_messages")
-            command("get_state")
-            command("get_session_stats")
+            // Validate the durable artifact before replacing the current branch.
+            readOmpHistoryArtifact(file, span, descriptor, kind) { _, _ -> }
+            reducer.beginNativeBranch()
+            readOmpHistoryArtifact(file, span, descriptor, kind, validatePayload = false) { metadata, payload ->
+                appendNativeRecord(file, checkNotNull(payload), ArchivedRecordSource.PAYLOAD, metadata)
+            }
+            reducer.finishNativeBranch(leafId)
+        }
+
+        private fun receiveArchived(frame: JsonObject, raw: OmpIncomingFrame.OnDisk) {
+            val span = OmpByteRange(0, raw.byteLength.toLong())
+            val archived = try { journal.archive(raw.file, span) } catch (failure: Exception) {
+                journalFailure(failure)
+                needsNativeRecovery = true
+                reduceNative(frame)
+                return
+            }
+            val recorded = appendJournal(buildJsonObject {
+                put("type", "wawlink_local"); put("action", "archived_frame")
+                put("frame", frame); put("offset", archived.offset); put("byteLength", archived.length)
+            })
+            val projected = JsonObject(frame + ("_wawlinkAtMillis" to recorded.getValue("_wawlinkAtMillis")))
+            try { applyArchivedFrame(projected, journal.payloads, archived, ArchivedRecordSource.PAYLOAD) }
+            catch (_: IllegalArgumentException) { throw badFrame() }
+        }
+
+        private fun JsonObject.archivedSpan(): OmpByteRange = OmpByteRange(getValue("offset").jsonPrimitive.long, getValue("byteLength").jsonPrimitive.long)
+
+        private fun archiveItem(span: OmpByteRange, source: ArchivedRecordSource, title: String, identity: String = "${span.offset}") =
+            ArchivedRecordItem("archive:${source.name}:$identity", title, span.offset, span.length, source)
+
+        private fun appendNativeRecord(file: File, span: OmpByteRange, source: ArchivedRecordSource, metadata: JsonObject) {
+            val entry = file.ompValue(span) as? JsonObject
+            if (entry != null) reducer.appendNativeBranchEntry(entry)
+            else reducer.appendArchivedNativeEntry(file.projectNativeEntry(span, metadata),
+                archiveItem(span, source, metadata.string("title", "历史原始记录")))
+        }
+
+        private fun applyArchivedFrame(frame: JsonObject, file: File, span: OmpByteRange, source: ArchivedRecordSource) {
+            val type = frame.string("type")
+            val command = frame.string("command")
+            if ((type == "wawlink_local" && frame.string("action") == "native_branch") || (type == "response" && command == "get_entries")) {
+                val restoreBranch = type == "wawlink_local"
+                val data = if (restoreBranch) span else file.ompMembers(span, setOf("data"))["data"] ?: return
+                val leafId = file.ompEnvelope(data, setOf("leafId"))["leafId"]?.jsonPrimitive?.contentOrNull
+                val index = linkedMapOf<String, Pair<JsonObject, OmpByteRange>>()
+                file.ompMembers(data, setOf("entries"))["entries"]?.let { records ->
+                    file.ompElements(records) { entry ->
+                        val metadata = file.ompNativeEntryMetadata(entry)
+                        check(index.put(metadata.getValue("id").jsonPrimitive.content, metadata to entry) == null)
+                    }
+                }
+                if (restoreBranch) {
+                    val branch = ArrayList<Pair<JsonObject, OmpByteRange>>()
+                    val visited = hashSetOf<String>()
+                    var cursor = leafId
+                    while (cursor != null) {
+                        check(visited.add(cursor))
+                        val record = index.getValue(cursor)
+                        branch.add(record)
+                        cursor = record.first["parentId"]?.jsonPrimitive?.contentOrNull
+                    }
+                    reducer.beginNativeBranch()
+                    for ((metadata, entry) in branch.asReversed()) appendNativeRecord(file, entry, source, metadata)
+                    reducer.finishNativeBranch(leafId)
+                } else reducer.updateNativeCompaction(index.values.map { it.first }, leafId)
+                return
+            }
+            val messageArray = when {
+                type == "agent_end" -> file.ompMembers(span, setOf("messages"))["messages"]
+                type == "response" && command in setOf("get_messages", "get_messages_page", "get_branch_messages") ->
+                    file.ompMembers(span, setOf("data"))["data"]?.let { file.ompMembers(it, setOf("messages"))["messages"] }
+                else -> null
+            }
+            if (messageArray != null) file.ompElements(messageArray) { message ->
+                val entry = file.ompValue(message) as? JsonObject
+                if (entry != null) reducer.restoreMessageFromSnapshot(entry, historical = type == "response")
+                else reducer.restoreArchivedMessage(file.projectOmpMessage(message), archiveItem(message, source, "消息原始记录"),
+                    historical = type == "response")
+            }
+            if (type == "wawlink_local") {
+                reducer.showArchivedFrame(frame, archiveItem(span, source, "会话原始记录"))
+                return
+            }
+            reduceNative(frame)
+            if (messageArray == null && !(type == "response" && command in setOf("get_state", "get_session_stats"))) {
+                val title = when {
+                    type.startsWith("tool_") -> "工具原始记录"
+                    type.startsWith("message_") -> "消息原始记录"
+                    else -> "OMP 原始记录"
+                }
+                reducer.showArchivedFrame(frame, archiveItem(span, source, title))
+            }
         }
 
         private suspend fun restoreExplorerQueue() {
@@ -1173,8 +1402,7 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
             if (runtime.wasInterrupted(containerId, containerGeneration)) throw OmpProcessStoppedException()
             repairing = false
             activeAttempt?.intentional = true
-            process?.let { stopProcess(it) }
-            process = null
+            ownedProcess.get()?.let { child -> reclaimChatProcess(child, activeAttempt)?.let { throw it } }
             activeAttempt?.processJob?.cancel()
             activeAttempt?.heartbeat?.cancel()
             activeAttempt?.pending?.values?.forEach { it.completeExceptionally(OmpProcessStoppedException()) }
@@ -1219,29 +1447,42 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
             if (interrupted(attempt) || startupGeneration != stopGeneration.get()) throw OmpProcessStoppedException()
             // Bun snapshots DNS servers; resume a fresh process on the next idle send after a network change.
             startedResolvConf = resolvConf?.value
+            val caller = currentCoroutineContext()
             val child = try {
-                withContainerFileOperation(runtime, containerId, files.stopGeneration, runningOnly = true, expectedRunGeneration = files.runGeneration) {
-                    runtime.openRunningProcess(containerId, args, workspace, mapOf("PI_NO_PTY" to "1", "PI_NO_TITLE" to "1",
-                        "WAWLINK_MANAGEMENT_DIRECTORY" to "${guestSessionDirectory(containerId, id)}/management",
-                        "WAWLINK_MANAGEMENT_INSTANCE" to attempt.managementInstance))
+                withContext(NonCancellable) {
+                    caller.ensureActive()
+                    val admitted = withContainerFileOperation(runtime, containerId, files.stopGeneration, runningOnly = true, expectedRunGeneration = files.runGeneration) {
+                        runtime.openRunningProcessWithIdentity(containerId, args, workspace, mapOf("PI_NO_PTY" to "1", "PI_NO_TITLE" to "1",
+                            "WAWLINK_MANAGEMENT_DIRECTORY" to "$directory/management",
+                            "WAWLINK_MANAGEMENT_INSTANCE" to attempt.managementInstance))
+                    }
+                    attempt.identity = admitted.identity
+                    // Retain the handle inside admission, including cancellation on return.
+                    ownedProcess.set(admitted.process)
+                    admitted.process
                 }
-            } catch (cancelled: CancellationException) { throw cancelled }
+            } catch (cancelled: CancellationException) {
+                attempt.intentional = true
+                ownedProcess.get()?.let { reclaimChatProcess(it, attempt)?.let(cancelled::addSuppressed) }
+                throw cancelled
+            }
             catch (failure: Exception) {
                 if (interrupted(attempt) || startupGeneration != stopGeneration.get()) throw OmpProcessStoppedException()
                 reportChatFailure(attempt, inspectInstallation = true)
                 throw failure
             }
-            if (interrupted(attempt) || startupGeneration != stopGeneration.get()) {
+            if (!caller.isActive || interrupted(attempt) || startupGeneration != stopGeneration.get()) {
                 attempt.intentional = true
-                stopProcess(child)
-                throw OmpProcessStoppedException()
+                val failure = OmpProcessStoppedException()
+                reclaimChatProcess(child, attempt)?.let(failure::addSuppressed)
+                caller.ensureActive()
+                throw failure
             }
-            process = child
             restartRequired = false
             val childJob = SupervisorJob(ownerJob)
             attempt.processJob = childJob
             val childScope = CoroutineScope(sessionScope.coroutineContext + childJob)
-            childScope.launch { drainStderr(child) }
+            childScope.launch { drainStderr(child, attempt) }
             childScope.launch { readOutput(child, attempt) }
             try {
                 val greeting = withTimeoutOrNull(180_000) { startReady.await() } ?: run {
@@ -1282,15 +1523,9 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                 command("get_state")
                 command("get_available_commands")
                 command("get_session_stats")
-                if (backendState.feed.isEmpty() && history != null) {
-                    val native = command("get_entries")["data"] as? JsonObject
-                    if (native != null) {
-                        local(buildJsonObject {
-                            put("action", "native_branch"); put("entries", native["entries"] ?: JsonArray(emptyList()))
-                            put("leafId", native["leafId"] ?: JsonNull)
-                        })
-                        command("get_state")
-                    }
+                if (history != null && (backendState.feed.isEmpty() || needsNativeRecovery)) {
+                    // The saved native branch can contain entries admitted just before a host crash.
+                    replayNativeBranch(attempt, buildJsonObject { put("sessionId", JsonNull) })
                 }
                 for ((index, queued) in restoredQueue.withIndex()) {
                     if (interrupted(attempt) || startupGeneration != stopGeneration.get()) {
@@ -1321,10 +1556,11 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                     })
                 }
                 if (failure !is OmpRpcTimeoutException) {
-                    if (process === child) process = null
-                    attempt.intentional = true
-                    childJob.cancel()
-                    stopProcess(child)
+                    if (ownedProcess.get() === child && attempt.terminalFailure == null) {
+                        attempt.intentional = true
+                        childJob.cancel()
+                        reclaimChatProcess(child, attempt)?.let(failure::addSuppressed)
+                    }
                 }
                 if (failure is CancellationException) throw failure
                 if (stopped) throw OmpProcessStoppedException()
@@ -1354,11 +1590,20 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
 
         private suspend fun writeFrame(frame: JsonObject, expectedAttempt: ChatAttempt? = activeAttempt) {
             val attempt = expectedAttempt ?: error("OMP 进程未启动")
-            val child = process ?: error("OMP 进程未启动")
+            val child = process ?: throw interruptionFailure(attempt)
             try {
-                writeOmpFrame(sessionScope, writeMutex, child, frame.toString().toByteArray(Charsets.UTF_8), rpcTiming.writeMs) {
+                writeOmpFrame(sessionScope, writeMutex, child, rpcTiming.writeMs, onTimeout = {
+                    attempt.localWriteTimeout = true
+                    sessionScope.launch {
+                        if (activeAttempt !== attempt || interrupted(attempt)) return@launch
+                        val problem = OmpPipeException("OMP 管道写入超时（${rpcTiming.writeMs}ms），已请求关闭旧进程\n${exitContext(attempt)}", writeTimedOut = true)
+                        diagnostics.warning(problem.message)
+                        park(attempt, problem, force = true)
+                        fail(problem, attempt)
+                    }
+                }, checkCurrent = {
                     if (activeAttempt !== attempt || interrupted(attempt)) throw interruptionFailure(attempt)
-                }
+                }) { writeOmpJournalRecord(it, frame) }
             } catch (failure: Exception) {
                 if (activeAttempt !== attempt || interrupted(attempt)) throw interruptionFailure(attempt)
                 if (failure !is CancellationException) reportChatFailure(attempt, inspectInstallation = !attempt.nativeReady)
@@ -1367,66 +1612,105 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
         }
 
         private suspend fun readOutput(child: Process, attempt: ChatAttempt) {
-            val decoder = OmpFrameDecoder()
             var failure: Throwable? = null
-            var protocolFailure = false
+            var partial = false
             try {
-                child.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-                    while (currentCoroutineContext().isActive) {
-                        val line = reader.readLine() ?: break
-                        if (line.isBlank()) continue
-                        val frame = try {
-                            val physical = DriverJson.parseToJsonElement(line) as? JsonObject ?: error("OMP 输出不是 JSON 对象")
-                            decoder.push(physical).also { decoded ->
-                                if (decoded != null) require((decoded["type"] as? JsonPrimitive)?.let { it.isString && it.content.isNotBlank() } == true)
-                                attempt.liveness.received()
+                OmpFrameDecoder(journal::temporary).use { decoder ->
+                    child.inputStream.use { input ->
+                        val reader = OmpRecordReader(input, OMP_WIRE_LINE_BYTES, OMP_WIRE_LINE_BYTES.toLong())
+                        while (currentCoroutineContext().isActive && activeAttempt === attempt && !interrupted(attempt)) {
+                            val line = try { reader.next() } catch (_: IllegalArgumentException) { throw badFrame() } ?: break
+                            if (!line.terminated) { partial = true; break }
+                            if (line.isBlank()) continue
+                            val incoming = try { decoder.push(line.parse(), line.byteLength.toInt()) }
+                            catch (_: Exception) { throw badFrame() }
+                            attempt.liveness.received()
+                            when (incoming) {
+                                is OmpIncomingFrame.Inline -> {
+                                    checkFrameType(incoming.value)
+                                    receive(incoming.value, attempt)
+                                }
+                                is OmpIncomingFrame.OnDisk -> incoming.use { raw ->
+                                    val span = OmpByteRange(0, raw.byteLength.toLong())
+                                    val frame = try { raw.file.projectOmpFrame(span) } catch (_: Exception) { throw badFrame() }
+                                    checkFrameType(frame)
+                                    receive(frame, attempt, raw)
+                                }
+                                null -> Unit
                             }
-                        } catch (_: Exception) {
-                            // Parser excerpts may contain secrets. Never retain the rejected source or cause.
-                            throw OmpProtocolException("OMP 通信协议响应损坏，请重新连接")
-                        } ?: continue
-                        if (activeAttempt !== attempt || interrupted(attempt)) break
-                        receive(frame, attempt)
+                        }
+                        partial = partial || decoder.hasPending
                     }
                 }
-                if (process === child) {
-                    val status = if (child.waitFor(250, TimeUnit.MILLISECONDS)) "，退出码 ${child.exitValue()}" else ""
-                    failure = IllegalStateException("OMP 输出流已关闭$status")
-                }
+                if (process === child && !interrupted(attempt)) failure = stdoutClosed(child, attempt, partial)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) {
-                protocolFailure = error is OmpProtocolException
-                failure = when (error) {
-                    is OmpProtocolException -> error
-                    is java.io.IOException -> OmpPipeException("OMP 管道读取失败：${ompIoDiagnostic(error)}，请重新连接")
+                failure = when {
+                    error is OmpProtocolException -> error
+                    !child.isAlive -> stdoutClosed(child, attempt, partial)
+                    error is java.io.IOException -> OmpPipeException("OMP 管道读取失败：${ompIoDiagnostic(error)}，请重新连接")
                     else -> IllegalStateException("OMP 事件处理失败（${error.javaClass.simpleName}），请重新连接")
                 }
-            }
-            finally {
-                if (process === child && failure != null) {
+            } finally {
+                val problem = failure
+                if (problem != null && activeAttempt === attempt && !attempt.intentional && ownedProcess.get() === child) {
                     val stopped = interrupted(attempt)
-                    if (!stopped) reportChatFailure(attempt, inspectInstallation = !attempt.nativeReady && !protocolFailure)
-                    process = null
+                    if (!stopped) {
+                        needsNativeRecovery = true
+                        reportChatFailure(attempt, inspectInstallation = !attempt.nativeReady && problem !is OmpProtocolException)
+                    }
                     backendSettled = true
-                    val reason = if (stopped) OmpProcessStoppedException() else failure
+                    val reason = if (stopped) OmpProcessStoppedException() else problem
+                    attempt.terminalFailure = reason
                     attempt.ready.completeExceptionally(reason)
                     attempt.pending.values.forEach { it.completeExceptionally(reason) }
                     attempt.heartbeat?.cancel()
-                    stopProcess(child)
-                    if (stopped) {
-                        stateMutex.withLock {
-                            if (activeAttempt === attempt) {
-                                requests.clear()
-                                recordLocal(buildJsonObject { put("action", "stopped") })
-                            }
-                        }
-                    } else fail(reason, attempt)
+                    try {
+                        if (!stopped) fail(reason, attempt)
+                    } finally {
+                        reclaimChatProcess(child, attempt)?.let { if (it !== reason) reason.addSuppressed(it) }
+                        attempt.processJob?.cancel()
+                    }
                 }
             }
         }
 
-        private suspend fun receive(frame: JsonObject, attempt: ChatAttempt) {
+        private fun badFrame() = OmpProtocolException("OMP 通信协议响应损坏，请重新连接")
+
+        private fun checkFrameType(frame: JsonObject) {
+            if ((frame["type"] as? JsonPrimitive)?.let { it.isString && it.content.isNotBlank() } != true) throw badFrame()
+        }
+
+        private fun exitContext(attempt: ChatAttempt): String = with(attempt) {
+            "时间=${java.time.Instant.now()}，引擎=${identity?.engine ?: "未知"}，启动器 PID=${identity?.launcherPid ?: "未知"}，" +
+                "已核验客体 PID=${identity?.verifiedGuestPid ?: "未知"}，容器运行代次=${files.runGeneration}，停止代次=$containerStopGeneration，" +
+                "阶段=$phase，最近事件=${java.time.Instant.ofEpochMilli(lastEventMillis)}，stderr ${stderrBytes.get()} B"
+        }
+
+        private fun stdoutClosed(child: Process, attempt: ChatAttempt, partial: Boolean): IllegalStateException {
+            val code = if (child.waitFor(250, TimeUnit.MILLISECONDS)) child.exitValue() else null
+            val status = code?.let { "，退出码 $it" } ?: "，未观察到启动器退出"
+            val detail = when {
+                attempt.localWriteTimeout -> "\n此连接发生过宿主管道写入超时。"
+                code == 137 -> "\n137 不能区分 SIGKILL（如系统回收或外部终止）与程序主动返回 137。"
+                else -> ""
+            }
+            val problem = IllegalStateException("OMP 输出流已关闭$status${if (partial) "，末尾帧未完整接收" else ""}\n${exitContext(attempt)}$detail")
+            if (activeAttempt === attempt && !interrupted(attempt)) diagnostics.warning(problem.message)
+            return problem
+        }
+
+        private suspend fun receive(frame: JsonObject, attempt: ChatAttempt, raw: OmpIncomingFrame.OnDisk? = null) {
+            if (activeAttempt !== attempt || interrupted(attempt)) return
             val type = frame.string("type")
+            attempt.lastEventMillis = System.currentTimeMillis()
+            when (type) {
+                "ready" -> attempt.phase = "已就绪"
+                "agent_start" -> attempt.phase = "模型运行"
+                "tool_execution_start" -> attempt.phase = "工具执行"
+                "tool_execution_end" -> attempt.phase = "工具已返回"
+                "session_settled", "agent_end" -> attempt.phase = "收到运行结束事件"
+            }
             if (type == "extension_error" && frame.string("extensionPath") == "${guestAgentDirectory(containerId)}/wawlink/management/session.mjs") {
                 attempt.managementFailure = "OMP 会话管理扩展加载或初始化失败，历史树与 Agent Hub 暂不可用"
             }
@@ -1449,9 +1733,10 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                     }
                 }
                 // Command metadata is process-local; it must not replay stale plugins after restart.
-                val recorded = if (type != "available_commands_update" && !(type == "response" &&
-                    (frame.string("id").startsWith("hb-") || frame.string("command") == "get_available_commands"))) appendJournal(frame) else frame
-                reduceNative(recorded)
+                val durable = type != "available_commands_update" && !(type == "response" &&
+                    (frame.string("id").startsWith("hb-") || frame.string("command") == "get_available_commands"))
+                if (raw == null || !durable) reduceNative(if (durable) appendJournal(frame) else frame)
+                else receiveArchived(frame, raw)
                 val automatic = type == "extension_ui_request" && reducer.state.autoApprove && isApprovalRequest(frame)
                 if (!automatic) publishState()
                 automatic
@@ -1481,9 +1766,10 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
             if (type == "model_changed" || type == "config_update") sessionScope.launch {
                 runCatching { command("get_state", expectedAttempt = attempt) }.onFailure { if (it !is CancellationException && activeAttempt === attempt && !interrupted(attempt) && process != null) fail(it) }
             }
-            if (type == "auto_compaction_start" || type == "auto_compaction_end" || (type == "response" && frame.string("command") == "compact")) {
+            if (type == "auto_compaction_end" || (type == "response" && frame.string("command") == "compact" && frame["success"]?.jsonPrimitive?.booleanOrNull != false)) {
                 sessionScope.launch {
-                    runCatching { command("get_entries", expectedAttempt = attempt) }.onFailure { if (it !is CancellationException && activeAttempt === attempt && !interrupted(attempt) && process != null) fail(it) }
+                    runCatching { requestExplorer(attempt, "explorer_history_compaction", buildJsonObject { put("sessionId", JsonNull) }) }
+                        .onFailure { if (it !is CancellationException && it !is OmpProcessStoppedException && activeAttempt === attempt && !interrupted(attempt) && process != null) fail(it, attempt) }
                 }
             }
             if (type == "session_settled" || (type == "agent_end" && frame["isTerminal"]?.jsonPrimitive?.booleanOrNull != false)) {
@@ -1493,12 +1779,16 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
             }
         }
 
-        private suspend fun drainStderr(child: Process) {
+        private suspend fun drainStderr(child: Process, attempt: ChatAttempt) {
             // Native provider errors can contain credentials; never retain or forward stderr.
             try {
                 child.errorStream.use { stream ->
                     val buffer = ByteArray(4096)
-                    while (currentCoroutineContext().isActive && stream.read(buffer) >= 0) { }
+                    while (currentCoroutineContext().isActive) {
+                        val count = stream.read(buffer)
+                        if (count < 0) break
+                        attempt.stderrBytes.addAndGet(count.toLong())
+                    }
                 }
             } catch (_: java.io.IOException) { }
         }
@@ -1530,26 +1820,25 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
         suspend fun parkForRepair() {
             repairing = true
             beginIntentionalStop()
-            process?.let { stopProcess(it) }
-            park()
+            park(force = true)
             mutate { it.copy(modelLoading = false) }
         }
 
-        suspend fun park(expectedAttempt: ChatAttempt? = activeAttempt, failure: Throwable? = null) = lifecycleMutex.withLock {
+        suspend fun park(expectedAttempt: ChatAttempt? = activeAttempt, failure: Throwable? = null, force: Boolean = false) = lifecycleMutex.withLock {
             if (activeAttempt !== expectedAttempt) return@withLock
             expectedAttempt?.terminalFailure = failure
             activeAttempt?.intentional = true
-            val child = process
-            process = null
+            val child = ownedProcess.get()
             backendSettled = true
             expectedAttempt?.heartbeat?.cancel(); expectedAttempt?.heartbeat = null
-            if (child != null) {
-                // stdin EOF is the actual RPC shutdown protocol; do not invent a shutdown command.
-                if (writeMutex.tryLock()) {
+            val cleanupFailure = if (child != null) {
+                // stdin EOF is the actual RPC shutdown protocol; clean up through the runtime if it doesn't exit.
+                if (!force && writeMutex.tryLock()) {
                     try { runCatching { child.outputStream.close() } } finally { writeMutex.unlock() }
-                    if (!child.waitFor(8, TimeUnit.SECONDS)) stopProcess(child)
-                } else stopProcess(child)
-            }
+                    child.waitFor(8, TimeUnit.SECONDS)
+                }
+                reclaimChatProcess(child, expectedAttempt)
+            } else null
             expectedAttempt?.processJob?.cancel(); expectedAttempt?.processJob = null
             val closedFailure = failure ?: OmpProcessStoppedException()
             expectedAttempt?.pending?.values?.forEach { it.completeExceptionally(closedFailure) }
@@ -1558,6 +1847,21 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
             if (backendState.isRunning) local(buildJsonObject { put("action", "stopped") })
             saveMetadata()
             parkRequested = false
+            if (cleanupFailure != null && failure == null && !disposed && expectedAttempt?.files?.isCurrent() != false) throw cleanupFailure
+        }
+
+        private suspend fun reclaimChatProcess(child: Process, attempt: ChatAttempt?): Exception? = withContext(NonCancellable + Dispatchers.IO) {
+            try {
+                runtime.closeProcess(containerId, child)
+                ownedProcess.compareAndSet(child, null)
+                runCatching { child.inputStream.close() }
+                runCatching { child.errorStream.close() }
+                runCatching { child.outputStream.close() }
+                null
+            } catch (failure: Exception) {
+                diagnostics.warning("OMP 进程回收失败（${failure.javaClass.simpleName}）${attempt?.let { "：${exitContext(it)}" }.orEmpty()}")
+                failure
+            }
         }
 
         fun dispose() {
@@ -1671,6 +1975,12 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
             when (action) {
                 "raw_input" -> reducer.rememberUserText(frame.string("promptId"), frame.string("text"))
                 "native_branch" -> reducer.restoreNativeBranch((frame["entries"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }, frame["leafId"]?.jsonPrimitive?.contentOrNull)
+                "native_artifact" -> restoreArtifact(frame)
+                "archived_frame" -> {
+                    val projected = frame.getValue("frame").jsonObject
+                    val recorded = JsonObject(projected + ("_wawlinkAtMillis" to frame.getValue("_wawlinkAtMillis")))
+                    applyArchivedFrame(recorded, journal.payloads, frame.archivedSpan(), ArchivedRecordSource.PAYLOAD)
+                }
                 "user" -> {
                     val position = frame["position"] as? JsonObject
                     val prompt = localAttachmentPrompt(frame, frame.string("localId"))
@@ -1780,59 +2090,110 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
             }
         }
 
-        private fun replayJournal(): Long? {
-            val file = eventJournal
+        private suspend fun replayJournal(): Long? {
+            val file = journal.events
             if (!file.exists()) return null
+            val context = currentCoroutineContext()
             var lastRecordedAt: Long? = null
-            file.bufferedReader().useLines { lines ->
-                lines.forEach { line ->
-                    if (line.isNotBlank()) {
-                        try {
-                            val frame = DriverJson.parseToJsonElement(line).jsonObject
+            var damaged = false
+            file.inputStream().use { input ->
+                val reader = OmpRecordReader(input)
+                while (true) {
+                    context.ensureActive()
+                    val record = reader.next() ?: break
+                    if (record.isBlank()) continue
+                    try {
+                        if (record.bytes == null) {
+                            val span = OmpByteRange(record.offset, record.byteLength)
+                            val frame = file.projectOmpFrame(span)
                             frame["_wawlinkAtMillis"]?.jsonPrimitive?.longOrNull?.let { lastRecordedAt = it }
-                            if (frame.string("type") == "wawlink_local") {
-                                if (frame.string("action") == "ask" && frame["answers"] == null) {
-                                    // Read old per-question journal answers into the grouped native card.
-                                    val oldId = frame.string("nodeId")
-                                    val requestId = oldId.substringBeforeLast(":q:", oldId)
-                                    val card = findAskCard(reducer.state.feed, requestId)
-                                    val index = oldId.substringAfterLast(":q:", "0").toIntOrNull() ?: 0
-                                    val question = card?.questions?.getOrNull(index)
-                                    if (question != null) {
-                                        val value = frame.string("answer")
-                                        val answer = if (question.options.any { it.label == value }) AskAnswer(question.id, listOf(value))
-                                            else AskAnswer(question.id, customInput = value)
-                                        val restored = card.answers.orEmpty().filterNot { it.questionId == question.id } + answer
-                                        reducer.update { state -> state.copy(feed = mapFeed(state.feed) { node ->
-                                            if (node is AskCardItem && node.id == requestId) node.copy(answers = restored) else node
-                                        }) }
-                                    }
-                                } else applyLocal(frame)
-                            } else reduceNative(frame)
-                        } catch (failure: Exception) {
-                            // An interrupted final append must not erase the readable transcript prefix.
-                            reducer.update { it.copy(error = "历史记录部分损坏：${failure.message}", status = SessionStatus.ERROR) }
+                            applyArchivedFrame(frame, file, span, ArchivedRecordSource.JOURNAL)
+                        } else {
+                            val frame = record.parse()
+                            frame["_wawlinkAtMillis"]?.jsonPrimitive?.longOrNull?.let { lastRecordedAt = it }
+                            if (frame.string("type") != "wawlink_local") reduceNative(frame)
+                            else if (frame.string("action") == "ask" && frame["answers"] == null) restoreOldAsk(frame)
+                            else applyLocal(frame)
                         }
-                    }
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { damaged = true }
                 }
             }
+            // Parser excerpts may contain credentials. Leave the readable prefix and suffix intact.
+            if (damaged) storageFailure = "历史记录包含无法读取的条目，其他条目已保留"
             return lastRecordedAt
+        }
+
+        private fun restoreOldAsk(frame: JsonObject) {
+            val oldId = frame.string("nodeId")
+            val requestId = oldId.substringBeforeLast(":q:", oldId)
+            val card = findAskCard(reducer.state.feed, requestId) ?: return
+            val index = oldId.substringAfterLast(":q:", "0").toIntOrNull() ?: 0
+            val question = card.questions.getOrNull(index) ?: return
+            val value = frame.string("answer")
+            val answer = if (question.options.any { it.label == value }) AskAnswer(question.id, listOf(value))
+                else AskAnswer(question.id, customInput = value)
+            val restored = card.answers.orEmpty().filterNot { it.questionId == question.id } + answer
+            reducer.update { state -> state.copy(feed = mapFeed(state.feed) { node ->
+                if (node is AskCardItem && node.id == requestId) node.copy(answers = restored) else node
+            }) }
         }
 
         private fun appendJournal(frame: JsonObject): JsonObject {
             val recorded = JsonObject(frame + ("_wawlinkAtMillis" to JsonPrimitive(System.currentTimeMillis())))
-            val file = eventJournal
-            try {
-                check(file.parentFile.isDirectory || file.parentFile.mkdirs()) { "无法创建日志目录" }
-                FileOutputStream(file, true).bufferedWriter(Charsets.UTF_8).use { writer ->
-                    writer.write(recorded.toString())
-                    writer.write('\n'.code)
-                }
-            } catch (failure: Exception) {
-                // Keep applying received frames and error reports in memory; reporting cannot depend on this disk.
-                storageFailure = "OMP 本地日志保存失败：${ompIoDiagnostic(failure)}；原生历史未删除，本地状态仅保留于内存"
-            }
+            try { journal.append(recorded) }
+            catch (failure: Exception) { journalFailure(failure) }
             return recorded
+        }
+
+        private fun journalFailure(failure: Exception) {
+            storageFailure = "OMP 本地日志保存失败：${ompIoDiagnostic(failure)}；原生历史未删除，本地状态可能仅保留于内存"
+        }
+
+        suspend fun copyJournalTo(newId: String) = stateMutex.withLock {
+            for ((from, to) in listOf(journal.events to journalFile(newId), journal.payloads to payloadFile(newId))) {
+                if (from.exists()) from.copyTo(to, overwrite = false)
+            }
+        }
+
+        private suspend fun archiveFile(record: ArchivedRecordItem): File = stateMutex.withLock {
+            check(!disposed && (detailRecords.values.any { it == record } || feedContainsRecord(reducer.state.feed, record) ||
+                explorer.ownsArchivedRecord(record))) {
+                "原始记录不属于当前会话或已失效"
+            }
+            when (record.source) {
+                ArchivedRecordSource.JOURNAL -> journal.events
+                ArchivedRecordSource.PAYLOAD -> journal.payloads
+            }
+        }
+
+        private fun feedContainsRecord(feed: List<FeedItem>, record: ArchivedRecordItem): Boolean = feed.any {
+            it == record || (it is ToolNodeItem && it.archivedResult == record) ||
+                (it is StepGroupNodeItem && feedContainsRecord(it.children, record))
+        }
+
+        suspend fun readArchivedRecord(record: ArchivedRecordItem, relativeOffset: Long, maxBytes: Int): ByteArray = withContext(Dispatchers.IO) {
+            require(relativeOffset in 0..record.byteLength && maxBytes in 1..OMP_FILE_BUFFER_BYTES)
+            val length = minOf(record.byteLength - relativeOffset, maxBytes.toLong()).toInt()
+            RandomAccessFile(archiveFile(record), "r").use { file ->
+                file.span(record.offset, record.byteLength)
+                file.seek(record.offset + relativeOffset)
+                ByteArray(length).also(file::readFully)
+            }
+        }
+
+        suspend fun exportArchivedRecord(record: ArchivedRecordItem, write: suspend (ByteArray, Int) -> Unit) = withContext(Dispatchers.IO) {
+            RandomAccessFile(archiveFile(record), "r").use { file ->
+                val input = file.span(record.offset, record.byteLength)
+                val buffer = ByteArray(OMP_FILE_BUFFER_BYTES)
+                while (true) {
+                    ensureActive()
+                    check(!disposed) { "会话已关闭" }
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    write(buffer, count)
+                }
+            }
         }
 
         private fun saveMetadata() {
@@ -1942,11 +2303,6 @@ private suspend fun cleanupManagementFiles(files: OmpFileSession, request: Strin
     runCatching { files.delete(request) }
     runCatching { files.delete(response) }
 }
-private fun stopProcess(process: Process) {
-    process.destroy()
-    if (!process.waitFor(2, TimeUnit.SECONDS)) { process.destroyForcibly(); process.waitFor(2, TimeUnit.SECONDS) }
-    runCatching { process.inputStream.close() }; runCatching { process.errorStream.close() }; runCatching { process.outputStream.close() }
-}
 private fun attachmentsJson(files: List<AttachmentFile>): JsonArray = JsonArray(files.map { file -> buildJsonObject {
     put("id", file.id); put("name", file.name); put("path", file.path); put("mimeType", file.mimeType); put("sizeBytes", file.sizeBytes); put("source", file.source.name)
 } })
@@ -2014,33 +2370,4 @@ private fun parseAskAnswers(value: JsonElement?): List<AskAnswer> = (value as? J
     val answer = element.jsonObject
     AskAnswer(answer.string("id"), answer["selectedOptions"]?.jsonArray.orEmpty().map { it.jsonPrimitive.content },
         answer["customInput"]?.jsonPrimitive?.contentOrNull)
-}
-
-/** Source-compatible protocol-v2 reassembly, including strict byte/order/UTF-8 validation. */
-internal class OmpFrameDecoder {
-    private data class Pending(val id: String, val count: Int, val length: Int, val bytes: ByteArrayOutputStream, var next: Int = 0)
-    private var pending: Pending? = null
-    fun push(frame: JsonObject): JsonObject? {
-        if (frame.string("type") != "rpc_chunk") {
-            check(pending == null) { "RPC 分块传输中断" }
-            return frame
-        }
-        val id = frame.string("chunkId")
-        val index = frame["index"]?.jsonPrimitive?.intOrNull ?: error("无效分块索引")
-        val count = frame["count"]?.jsonPrimitive?.intOrNull ?: error("无效分块数量")
-        val length = frame["byteLength"]?.jsonPrimitive?.intOrNull ?: error("无效分块长度")
-        require(id.isNotEmpty() && id.length <= 128 && count in 2..256 && index in 0 until count && length in 1_048_576..67_108_864) { "无效 RPC 分块元数据" }
-        val data = frame.string("data")
-        val bytes = Base64.getDecoder().decode(data)
-        require(bytes.isNotEmpty() && bytes.size <= 262_144 && Base64.getEncoder().encodeToString(bytes) == data) { "无效 RPC 分块内容" }
-        val active = pending ?: Pending(id, count, length, ByteArrayOutputStream(minOf(length, 1_048_576))).also { require(index == 0); pending = it }
-        require(active.id == id && active.count == count && active.length == length && active.next == index) { "RPC 分块顺序不匹配" }
-        require(active.bytes.size() + bytes.size <= length) { "RPC 分块超过声明长度" }
-        active.bytes.write(bytes); active.next++
-        if (active.next < count) return null
-        require(active.bytes.size() == length) { "RPC 分块长度不匹配" }
-        pending = null
-        val decoder = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
-        return DriverJson.parseToJsonElement(decoder.decode(java.nio.ByteBuffer.wrap(active.bytes.toByteArray())).toString()).jsonObject
-    }
 }

@@ -17,6 +17,7 @@ kotlin {
             dependencies {
                 api(project(":container-runtime"))
                 implementation("org.yaml:snakeyaml:2.4")
+                implementation("com.google.code.gson:gson:2.13.2")
             }
         }
         androidMain { dependsOn(jvmSharedMain) }

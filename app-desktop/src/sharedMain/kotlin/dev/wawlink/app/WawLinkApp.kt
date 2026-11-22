@@ -27,6 +27,9 @@ import dev.wawlink.protocol.*
 import dev.wawlink.runtime.*
 import dev.wawlink.ui.*
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -158,6 +161,31 @@ fun WawLinkApp(app: AppCoordinator, files: HostFiles, navigation: HostNavigation
     }
     var savedSessionIds by rememberSaveable { mutableStateOf(emptyList<String>()) }
     fun leaveChat() { page = "home" }
+    fun archiveAccess(sessionId: String, controller: AgentSessionController, route: String): ArchivedRecordAccess {
+        fun ownsSession(): Boolean = page == route && selectedSession == sessionId && app.openedSession(sessionId) === controller
+        suspend fun requireOwner() {
+            currentCoroutineContext().ensureActive()
+            if (!ownsSession()) throw CancellationException("会话已切换")
+        }
+        return ArchivedRecordAccess(
+            isCurrent = ::ownsSession,
+            read = { record, offset, count ->
+                requireOwner()
+                app.pool.readArchivedRecord(sessionId, record, offset, count).also { requireOwner() }
+            },
+            save = { record ->
+                requireOwner()
+                files.saveFile("原始记录.json", "application/json") { output ->
+                    requireOwner()
+                    app.pool.exportArchivedRecord(sessionId, record) { bytes, count ->
+                        requireOwner()
+                        output.write(bytes, 0, count)
+                    }
+                    requireOwner()
+                }.also { requireOwner() }
+            },
+        )
+    }
     fun openResources(kind: String, containerId: String, workspace: String? = null, sessionId: String? = null, initial: String? = null) {
         if (page != "plugins" && page != "skills") resourcesReturn = page
         selectedContainer = containerId
@@ -305,7 +333,7 @@ fun WawLinkApp(app: AppCoordinator, files: HostFiles, navigation: HostNavigation
                                     onDispose { if (page == "home" || selectedSession != current.sessionId) current.sessionId?.let(app::leaveSession) }
                                 }
                                 val controller = remember(current.sessionId) { runCatching { app.openSession(requireNotNull(current.sessionId)) } }
-                                controller.fold(onSuccess = {
+                                controller.fold(onSuccess = { sessionController ->
                                     val record = sessions.firstOrNull { s -> s.record.id == current.sessionId }?.record
                                     if (record != null) CompositionLocalProvider(
                                         LocalComposerDraftRepository provides app.drafts,
@@ -315,7 +343,8 @@ fun WawLinkApp(app: AppCoordinator, files: HostFiles, navigation: HostNavigation
                                         LocalAgentAttachmentHandler provides remember(app.runtime, record.containerId) { SessionAttachmentReader(app.runtime, record.containerId) },
                                     ) {
                                         val management = remember(record.containerId, record.workspace) { app.pool.management(record.containerId, record.workspace) }
-                                        AgentChatScreen(it, app.pool.providers(record.containerId), management, ::leaveChat, { createInContext(record.id) },
+                                        val archivedRecords = remember(app, files, record.id, sessionController) { archiveAccess(record.id, sessionController, "chat") }
+                                        AgentChatScreen(sessionController, app.pool.providers(record.containerId), management, ::leaveChat, { createInContext(record.id) },
                                         { selectedContainer = record.containerId; settingsReturn = "chat"; page = "providers" },
                                         { selectedContainer = record.containerId; settingsReturn = "chat"; page = "management" },
                                         { selectedContainer = record.containerId; settingsReturn = "chat"; page = "framework" }, files::pickAttachments,
@@ -330,7 +359,7 @@ fun WawLinkApp(app: AppCoordinator, files: HostFiles, navigation: HostNavigation
                                         onFork = { source -> app.registerFork(record.id, source) },
                                         onOpenFork = { id -> selectedSession = id; page = "chat" },
                                         navigation = chatNavigations.getOrPut(record.id) { AgentChatNavigation() }, appearance = appearance,
-                                        onRequestOmpRepair = { app.requestOmpInstallation(record.containerId) })
+                                        onRequestOmpRepair = { app.requestOmpInstallation(record.containerId) }, archivedRecords = archivedRecords)
                                     }
                                     else Box(Modifier.windowInsetsPadding(topInsets)) { EmptyHost("会话已删除") }
                                 }, onFailure = { error -> Column(Modifier.windowInsetsPadding(topInsets)) { AgentTopBar("无法进入会话", { page = "home" }); EmptyHost(error.message ?: error.toString()) } })
@@ -345,6 +374,7 @@ fun WawLinkApp(app: AppCoordinator, files: HostFiles, navigation: HostNavigation
                                         LocalAgentAttachmentHandler provides remember(app.runtime, record.containerId) { SessionAttachmentReader(app.runtime, record.containerId) },
                                     ) {
                                         val management = remember(record.containerId, record.workspace) { app.pool.management(record.containerId, record.workspace) }
+                                        val archivedRecords = remember(app, files, record.id, main) { archiveAccess(record.id, main, "hub") }
                                         AgentHubScreen(app.pool.explorer(record.id), main, app.pool.providers(record.containerId),
                                             management,
                                             onBack = { page = "chat" }, onMain = { page = "chat" },
@@ -361,7 +391,7 @@ fun WawLinkApp(app: AppCoordinator, files: HostFiles, navigation: HostNavigation
                                                     val container = app.runtime.containers.value.firstOrNull { it.config.id == record.containerId }?.config ?: error("会话容器已不存在")
                                                     ContainerFileService(app.runtime, container).exportFile(export.path, output)
                                                 }
-                                            }, registerBack = { handler -> if (page == "hub") hubNavigation.onBack = handler })
+                                            }, registerBack = { handler -> if (page == "hub") hubNavigation.onBack = handler }, archivedRecords = archivedRecords)
                                     }
                                 }, onFailure = { error -> Column { AgentTopBar("无法进入 Agent", { page = "chat" }); EmptyHost(error.message ?: error.toString()) } })
                             }

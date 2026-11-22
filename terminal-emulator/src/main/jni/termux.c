@@ -202,12 +202,17 @@ JNIEXPORT void JNICALL Java_com_termux_terminal_JNI_setPtyUTF8Mode(JNIEnv* TERMU
     }
 }
 
-JNIEXPORT jint JNICALL Java_com_termux_terminal_JNI_waitFor(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint pid)
+JNIEXPORT jint JNICALL Java_com_termux_terminal_JNI_waitFor(JNIEnv* env, jclass TERMUX_UNUSED(clazz), jint pid)
 {
     int status;
     pid_t result;
     do { result = waitpid(pid, &status, 0); } while (result < 0 && errno == EINTR);
-    if (result < 0) return -1;
+    if (result < 0) {
+        int error = errno;
+        char message[100];
+        snprintf(message, sizeof(message), "Cannot wait for PTY process: PID %d errno=%d", pid, error);
+        return throw_runtime_exception(env, message);
+    }
     if (WIFEXITED(status)) {
         return WEXITSTATUS(status);
     } else if (WIFSIGNALED(status)) {

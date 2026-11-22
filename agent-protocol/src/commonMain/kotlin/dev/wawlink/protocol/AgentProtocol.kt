@@ -119,6 +119,22 @@ data class ChatSessionUiState(
 }
 
 sealed interface FeedItem { val id: String }
+
+/** Storage namespace for a raw byte range; neither value identifies a host path. */
+enum class ArchivedRecordSource { JOURNAL, PAYLOAD }
+
+/**
+ * Byte range of an exceptional raw record, resolved only within the owning session.
+ * [offset] and [byteLength] are source bytes, not UTF-16 indices or a decoded preview length.
+ */
+data class ArchivedRecordItem(
+    override val id: String,
+    val title: String,
+    val offset: Long,
+    val byteLength: Long,
+    val source: ArchivedRecordSource = ArchivedRecordSource.JOURNAL,
+) : FeedItem
+
 /** [accepted] becomes true only after the agent admits the message; previews may still be withdrawn. */
 data class UserMessageItem(override val id: String, val text: String, val attachments: List<AttachmentFile> = emptyList(), val timestamp: Long = 0, val accepted: Boolean = true) : FeedItem
 /** [startedAtMillis] is the original live start; completed nodes render their frozen [elapsedSec]. */
@@ -162,6 +178,7 @@ data class ToolNodeItem(
     val codeInterpreter: String? = null,
     val codeText: String? = null,
     val resultText: String? = null,
+    val archivedResult: ArchivedRecordItem? = null,
 ) : FeedItem
 sealed interface ToolPreview {
     data class CommandOneLine(val cmd: String) : ToolPreview

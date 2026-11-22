@@ -39,6 +39,7 @@ internal fun SubagentScreen(
     onExport: (RuntimeAgent) -> Unit, onPickFiles: suspend () -> List<AttachmentFile>,
     onPickContainerFiles: suspend (String) -> List<AttachmentFile>, onOpenFile: (String, String) -> Unit,
     onDispatch: (RuntimeAgent) -> Unit, locateMessage: String?, onLocated: () -> Unit,
+    archivedRecords: ArchivedRecordAccess?,
 ) {
     var controller by remember(agent.instanceKey) { mutableStateOf<RuntimeAgentSessionController?>(null) }
     var error by remember(agent.instanceKey) { mutableStateOf<String?>(null) }
@@ -57,6 +58,9 @@ internal fun SubagentScreen(
     }
     LaunchedEffect(locateMessage) { if (locateMessage != null) tab = "chat" }
     val childState = controller?.state?.collectAsState()?.value
+    var archivedRecord by remember(agent.instanceKey, controller, archivedRecords) { mutableStateOf<ArchivedRecordItem?>(null) }
+    val archiveAccess = archivedRecords?.takeIf { it.isCurrent() }
+    LaunchedEffect(tab, archiveAccess) { if (tab != "chat" || archiveAccess == null) archivedRecord = null }
     val readonly = agent.advisor || !agent.canSend || !hub.connected
     val currentAgent by rememberUpdatedState(agent)
     val activeController = controller
@@ -107,7 +111,12 @@ internal fun SubagentScreen(
         holder.SaveableStateProvider(tab) {
             when (tab) {
                 "chat" -> {
-                    if (activeController != null && childState != null) CompositionLocalProvider(LocalAgentFileLinkHandler provides { path -> onOpenFile(currentAgent.workspace ?: childState.workspace, path) }) {
+                    if (activeController != null && childState != null) CompositionLocalProvider(
+                        LocalAgentFileLinkHandler provides { path -> onOpenFile(currentAgent.workspace ?: childState.workspace, path) },
+                        LocalOpenArchivedRecord provides archiveAccess?.let { access ->
+                            { record: ArchivedRecordItem -> if (access.isCurrent()) archivedRecord = record }
+                        },
+                    ) {
                         SubagentChat(agent, childState, activeController, providers, modelRepository, readonly, busy,
                             onPickFiles, { onPickContainerFiles(currentAgent.workspace ?: childState.workspace) },
                             { onControl(agent, RuntimeAgentOperation.REVIVE) }, { onControl(agent, RuntimeAgentOperation.STOP) }, { refresh++ }, locateMessage, onLocated,
@@ -123,6 +132,9 @@ internal fun SubagentScreen(
                 "jobs" -> SubagentJobs(agent, hub, onOpenFile)
             }
         }
+    }
+    if (archiveAccess != null) archivedRecord?.let { record ->
+        key(archiveAccess, record) { ArchivedRecordScreen(record, archiveAccess) { archivedRecord = null } }
     }
 }
 

@@ -388,22 +388,21 @@ class LocalContainerRuntime internal constructor(
         owned.forEach { it.stopping = true }
         // Readers can observe EOF immediately after TERM; invalidate their lifetime first.
         publish()
-        owned.forEach { it.outputDrainer?.cancel(); it.refreshDescendants() }
+        owned.forEach { it.outputDrainer?.cancel() }
         val root = configurations[id]?.engine == ContainerEngineType.CHROOT
-        terminate(owned, root, false)
-        owned.forEach { if (it.process.isAlive) it.process.destroy() }
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-        while (System.nanoTime() < deadline && owned.any { it.hasLiveProcesses() }) Thread.sleep(50)
-        terminate(owned, root, true)
-        owned.forEach { if (it.process.isAlive) it.process.destroyForcibly() }
-        waitForTrackedExit(owned, 2)
+        val cleanupFailure = reclaimProcesses(owned, root, termSeconds = 3)
+        val remaining = try { owned.filter { it.hasLiveProcesses() } } catch (failure: Exception) {
+            if (cleanupFailure == null) throw failure
+            if (failure !== cleanupFailure) cleanupFailure.addSuppressed(failure)
+            throw cleanupFailure
+        }
+        owned.filterNot { it in remaining }.forEach { packageTerminalLeases.remove(it)?.unlock() }
+        cleanupFailure?.let { throw it }
         if (root && (owned.isNotEmpty() || keepers.containsKey(id) || engines.hasOwnedMounts(id))) {
             val canonicalRoot = RootfsAccess.canonicalRoot(config(id), engines::rootCommand)
             engines.rootCommand(ChrootProcessCleanup.script(canonicalRoot))
         }
-        owned.forEach { it.terminal?.close() }
-        check(owned.none { it.hasLiveProcesses() }) { "容器仍有已跟踪进程未退出，已保留挂载以保护文件系统" }
-        owned.forEach { packageTerminalLeases.remove(it)?.unlock() }
+        check(remaining.isEmpty()) { "容器仍有已跟踪进程未退出，已保留挂载以保护文件系统" }
         try { engines.unmount(id); errors.remove(id) }
         catch (failure: Throwable) { errors[id] = failure.message.orEmpty(); publish(); throw failure }
         processes.remove(id)
@@ -418,6 +417,48 @@ class LocalContainerRuntime internal constructor(
         while (owned.any { it.hasLiveProcesses() } && System.nanoTime() < deadline) Thread.sleep(50)
     }
 
+    /** Give su time to relay the guest's status before escalating to its separately pinned host PID. */
+    private fun reclaimProcesses(owned: List<TrackedProcess>, asRoot: Boolean, termSeconds: Long): Exception? {
+        // A denied identity read does not authorize any signal, even to a held launcher.
+        owned.forEach { it.refreshDescendants() }
+        var failure: Exception? = null
+        fun attempt(action: () -> Unit) {
+            try { action() } catch (error: Exception) {
+                val primary = failure
+                if (primary == null) failure = error else if (primary !== error) primary.addSuppressed(error)
+            }
+        }
+        fun signal(force: Boolean) {
+            if (!asRoot) owned.forEach { attempt { it.terminateFallback(force) } }
+            attempt { signalIdentities(owned.flatMap { it.liveIdentities() }.distinct().asReversed(), asRoot, force) }
+        }
+        signal(false)
+        attempt { waitForTrackedExit(owned, termSeconds) }
+        attempt {
+            owned.forEach { it.refreshDescendants() }
+            signal(true)
+        }
+        attempt { waitForTrackedExit(owned, 2) }
+        if (asRoot) {
+            for (force in listOf(false, true)) {
+                val launchers = try {
+                    owned.filter { it.livePids().isEmpty() }.mapNotNull { it.liveLauncherIdentity() }.distinct()
+                } catch (error: Exception) {
+                    attempt { throw error }
+                    break
+                }
+                if (launchers.isEmpty()) break
+                attempt { signalIdentities(launchers, asRoot = true, force = force) }
+                attempt { waitForTrackedExit(owned, 2) }
+            }
+        }
+        owned.forEach { tracked -> attempt {
+            tracked.refreshDescendants()
+            if (!tracked.hasLiveProcesses()) tracked.terminal?.close()
+        } }
+        return failure
+    }
+
     private fun stopIdleLocked(id: String, scheduledStopGeneration: Long?, keeperAtSchedule: TrackedProcess?) {
         if (stopGenerations[id] != scheduledStopGeneration || keepers[id] !== keeperAtSchedule ||
             processes[id].orEmpty().any { !it.keeper && !it.stopping }) return
@@ -426,22 +467,47 @@ class LocalContainerRuntime internal constructor(
         catch (failure: Exception) { errors[id] = "容器自动休眠失败：${failure.message}"; publish() }
     }
 
-    private fun terminate(owned: List<TrackedProcess>, asRoot: Boolean, force: Boolean) {
-        if (!asRoot) owned.forEach { it.terminateFallback(force) }
-        val identities = owned.flatMap { it.liveIdentities() }.distinct().asReversed()
+    private fun signalIdentities(identities: List<Pair<Long, String>>, asRoot: Boolean, force: Boolean) {
         if (identities.isEmpty()) return
         val signal = if (force) "KILL" else "TERM"
-        val command = identities.joinToString("\n") { (pid, start) -> """
+        // The privileged shell exposes strerror, not a numeric errno. Normalize known C-locale
+        // errors in the shell and never include its raw diagnostics in the failure reported to callers.
+        val command = "# wawlink-root-process\nexport LC_ALL=C; set -f\n" + identities.joinToString("\n") { (pid, start) -> """
             stat=${'$'}(cat /proc/$pid/stat 2>/dev/null)
             if [ -n "${'$'}stat" ]; then
                 rest=${'$'}{stat##*) }; set -- ${'$'}rest
-                if [ "${'$'}#" -ge 20 ]; then
+                if [ "${'$'}#" -ge 20 ] && [ "${'$'}1" != Z ] && [ "${'$'}1" != X ]; then
                     shift 19
-                    if [ "${'$'}1" = ${shellQuote(start)} ]; then kill -$signal $pid 2>/dev/null || true; fi
+                    if [ "${'$'}1" = ${shellQuote(start)} ]; then
+                        if msg=${'$'}(kill -$signal $pid 2>&1); then :; else
+                            case "${'$'}msg" in
+                                *'No such process'*) ;;
+                                *'Operation not permitted'*) printf '%s\n' '$pid EPERM(1)' ;;
+                                *'Permission denied'*) printf '%s\n' '$pid EACCES(13)' ;;
+                                *'Invalid argument'*) printf '%s\n' '$pid EINVAL(22)' ;;
+                                *) printf '%s\n' '$pid unavailable' ;;
+                            esac
+                        fi
+                    fi
                 fi
+            elif [ -d /proc/$pid ]; then
+                printf '%s\n' '$pid stat-unreadable'
             fi
-        """.trimIndent() } + "\ntrue"
-        if (asRoot) engines.rootCommand(command) else HostCommands.run(listOf("sh", "-c", command))
+        """.trimIndent() } + "\nprintf '%s\\n' 'wawlink-signal-complete'"
+        val targets = identities.joinToString { it.first.toString() }
+        val output = try {
+            if (asRoot) engines.rootCommand(command) else HostCommands.run(listOf("sh", "-c", command))
+        } catch (_: Exception) {
+            error("无法发出终止信号：PID $targets signal=$signal errno=unavailable")
+        }
+        check(output.lineSequence().any { it == "wawlink-signal-complete" }) {
+            "无法确认终止信号：PID $targets signal=$signal errno=unavailable"
+        }
+        val denied = output.lineSequence().mapNotNull { line ->
+            val (pid, errno) = signalResult.matchEntire(line)?.destructured ?: return@mapNotNull null
+            if (identities.none { it.first.toString() == pid }) null else "PID $pid signal=$signal errno=$errno"
+        }.toList()
+        check(denied.isEmpty()) { "无法终止进程：${denied.joinToString()}" }
     }
 
     override suspend fun update(config: ContainerConfig, migrateOwnership: Boolean) = withContext(Dispatchers.IO) { trackOperation(config.id, config.displayName, "检查引擎设置") { report ->
@@ -1097,7 +1163,10 @@ class LocalContainerRuntime internal constructor(
         }
     }
 
-    override suspend fun openRunningProcess(id: String, arguments: List<String>, cwd: String, environment: Map<String, String>): Process {
+    override suspend fun openRunningProcess(id: String, arguments: List<String>, cwd: String, environment: Map<String, String>): Process =
+        openRunningProcessWithIdentity(id, arguments, cwd, environment).process
+
+    override suspend fun openRunningProcessWithIdentity(id: String, arguments: List<String>, cwd: String, environment: Map<String, String>): AdmittedContainerProcess {
         val generation = containers.value.firstOrNull { it.config.id == id }?.stopGeneration
         val operation = currentCoroutineContext()[ContainerFileOperation]?.takeIf { it.containerId == id }
         return withContext(Dispatchers.IO) {
@@ -1110,7 +1179,10 @@ class LocalContainerRuntime internal constructor(
                 check(keepers[id]?.let { !it.stopping && it.isAlive } == true) { "容器已停止" }
                 if (operation != null) operation.runGeneration = runGenerations[id]
                 idleJobs.remove(id)?.cancel()
-                launchLocked(config(id), arguments, cwd, environment, false, false).process
+                val config = config(id)
+                val tracked = launchLocked(config, arguments, cwd, environment, false, false)
+                AdmittedContainerProcess(tracked.process, ProcessAdmissionIdentity(config.engine, tracked.launcherPid,
+                    tracked.pid.takeIf { config.engine == ContainerEngineType.CHROOT }))
             }
         }
     }
@@ -1131,19 +1203,20 @@ class LocalContainerRuntime internal constructor(
         // A concurrent container stop may also signal these same pinned identities safely.
         tracked.cleanupMutex.withLock {
             tracked.outputDrainer?.cancel()
-            tracked.refreshDescendants()
-            terminate(listOf(tracked), root, false)
-            if (process.isAlive) process.destroy()
-            waitForTrackedExit(listOf(tracked), 2)
-            tracked.refreshDescendants()
-            terminate(listOf(tracked), root, true)
-            if (process.isAlive) process.destroyForcibly()
-            waitForTrackedExit(listOf(tracked), 2)
-            tracked.terminal?.close()
-            check(!tracked.hasLiveProcesses()) { "容器命令仍有已跟踪子进程未退出，已保留进程身份供重试" }
-            mutex.withLock {
-                // Stop/delete may already have removed this record. Never touch a newer run.
-                reapLocked(id, tracked)
+            try {
+                val cleanupFailure = reclaimProcesses(listOf(tracked), root, termSeconds = 2)
+                val live = try { tracked.hasLiveProcesses() } catch (failure: Exception) {
+                    if (cleanupFailure == null) throw failure
+                    if (failure !== cleanupFailure) cleanupFailure.addSuppressed(failure)
+                    throw cleanupFailure
+                }
+                cleanupFailure?.let { terminalFailure(id, tracked, "容器命令关闭失败", it) }
+                if (!live) mutex.withLock { reapLocked(id, tracked) }
+                cleanupFailure?.let { throw it }
+                check(!live) { "容器命令仍有已跟踪子进程未退出，已保留进程身份供重试" }
+            } catch (failure: Exception) {
+                terminalFailure(id, tracked, "容器命令关闭失败", failure)
+                throw failure
             }
         }
     }
@@ -1157,25 +1230,36 @@ class LocalContainerRuntime internal constructor(
             if (pty) createPtyTransport(builder).also { terminal = it }.process else builder.start()
         }
         catch (failure: Throwable) { pidFile?.delete(); throw IllegalStateException("无法启动容器引擎：${failure.message}", failure) }
-        val identity = if (pidFile != null) {
-            var result: Pair<Long, String>? = null
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-            while (System.nanoTime() < deadline && result == null && process.isAlive) {
-                result = TrackedProcess.handshake(pidFile)
-                if (result == null) Thread.sleep(20)
+        fun abortAdmission(failure: Throwable): Nothing {
+            pidFile?.delete() // No acknowledgement: the privileged shell must not exec the guest.
+            try {
+                if (!root && process.isAlive) process.destroyForcibly()
+                val seconds = if (root) 11L else 2L
+                check(process.waitFor(seconds, TimeUnit.SECONDS)) { "容器启动器在拒绝执行后未退出" }
+            } catch (cleanup: Exception) {
+                if (cleanup is InterruptedException) Thread.currentThread().interrupt()
+                failure.addSuppressed(cleanup)
+            } finally {
+                try { terminal?.close() } catch (cleanup: Exception) { failure.addSuppressed(cleanup) }
             }
-            result ?: TrackedProcess.handshake(pidFile)
-        } else null
-        if (root && identity == null) {
-            process.destroyForcibly(); terminal?.close(); pidFile?.delete()
-            error("无法安全识别 su 启动的 chroot PID；执行确认未发送，Root Shell 将超时退出")
+            throw failure
         }
         val tracked = try {
+            val identity = if (pidFile != null) {
+                var result: Pair<Long, String>? = null
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                while (System.nanoTime() < deadline && result == null && process.isAlive) {
+                    result = TrackedProcess.handshake(pidFile)
+                    if (result == null) Thread.sleep(20)
+                }
+                result ?: TrackedProcess.handshake(pidFile)
+                    ?: error("无法安全识别 su 启动的 chroot PID；未确认执行")
+            } else null
             TrackedProcess(process, keeper, scope, identity, if (root) engines::rootSnapshot else null, terminal,
-                ownsProcessGroup = !root && pty && paths.isAndroid)
-        }
-        catch (failure: Throwable) { process.destroyForcibly(); terminal?.close(); pidFile?.delete(); throw failure }
-        if (tracked.pid == null) { process.destroyForcibly(); terminal?.close(); pidFile?.delete(); error("无法识别容器进程 PID，拒绝启动以避免遗留进程") }
+                ownsProcessGroup = !root && pty && paths.isAndroid, confirmLauncher = root).also {
+                check(it.pid != null) { "无法识别容器进程 PID，拒绝启动以避免遗留进程" }
+            }
+        } catch (failure: Throwable) { abortAdmission(failure) }
         processes.getOrPut(config.id) { mutableListOf() } += tracked
         if (keeper) tracked.outputDrainer = scope.launch {
             try {
@@ -1232,10 +1316,13 @@ class LocalContainerRuntime internal constructor(
             try {
                 check(File(pidFile.path + ".ack").createNewFile()) { "无法确认 Root 进程执行" }
             } catch (failure: Throwable) {
-                // Tracking is installed before acknowledgement, including when filesystem I/O fails.
-                try { terminate(listOf(tracked), root, true) } catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }
-                process.destroyForcibly()
-                try { terminal?.close() } catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }
+                // Keep the original acknowledgement error and the tracked record if cleanup fails.
+                tracked.stopping = true
+                tracked.outputDrainer?.cancel()
+                try {
+                    reclaimProcesses(listOf(tracked), root, termSeconds = 2)?.let(failure::addSuppressed)
+                    if (!tracked.hasLiveProcesses()) reapLocked(config.id, tracked)
+                } catch (cleanup: Exception) { failure.addSuppressed(cleanup) }
                 throw failure
             } finally { pidFile.delete() }
         }
@@ -1265,22 +1352,32 @@ class LocalContainerRuntime internal constructor(
             val shell = mutex.withLock { config(id).shell }
             if (generation != null && wasInterrupted(id, generation)) throw CancellationException("容器已停止或重新启动")
             val process = openProcess(id, listOf(shell, "-lc", command), cwd)
-            return collect(process)
+            return collect(id, process)
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
             if (generation != null && wasInterrupted(id, generation)) throw CancellationException("容器已停止或重新启动", failure)
             throw failure
         }
     }
-    private suspend fun collect(process: Process): String = coroutineScope {
+    private suspend fun collect(id: String, process: Process): String = coroutineScope {
         val stdout = async(Dispatchers.IO) { process.inputStream.bufferedReader().use { it.readText() } }
         val stderr = async(Dispatchers.IO) { process.errorStream.bufferedReader().use { it.readText() } }
+        var primary: Throwable? = null
         try {
-            val code = withContext(Dispatchers.IO) { process.waitFor() }
+            val code = runInterruptible(Dispatchers.IO) { process.waitFor() }
             val output = stdout.await() + stderr.await()
             check(code == 0) { "容器命令失败（$code）：${output.trim()}" }
             output
-        } finally { if (process.isAlive) process.destroy() }
+        } catch (failure: Throwable) {
+            primary = failure
+            throw failure
+        } finally {
+            primary?.let { failure ->
+                try { closeProcess(id, process) } catch (cleanup: Exception) {
+                    if (failure !== cleanup) failure.addSuppressed(cleanup)
+                }
+            }
+        }
     }
 
     override suspend fun openTerminal(id: String): TerminalSession =
@@ -1353,13 +1450,15 @@ class LocalContainerRuntime internal constructor(
                     override fun close() {
                         if (!closing.compareAndSet(false, true)) return
                         scope.launch {
-                            try { closeProcess(id, process) }
-                            catch (cancelled: CancellationException) { throw cancelled }
-                            catch (failure: Exception) { terminalFailure(id, tracked, "终端关闭失败", failure) }
-                            finally {
-                                try { tracked.terminal?.close() }
-                                catch (failure: Exception) { terminalFailure(id, tracked, "终端 PTY 关闭失败", failure) }
+                            try {
+                                closeProcess(id, process)
+                                // Natural exits are reaped before the view detaches; retain buffered PTY output until then.
+                                tracked.terminal?.close()
                                 alive.value = false
+                            } catch (cancelled: CancellationException) { throw cancelled }
+                            catch (failure: Exception) {
+                                closing.set(false)
+                                terminalFailure(id, tracked, "终端关闭失败", failure)
                             }
                         }
                     }
@@ -1544,6 +1643,7 @@ class LocalContainerRuntime internal constructor(
 
     private data class Tool(val id: String, val title: String, val icon: String, val probe: String, val version: String, val packages: Map<String, String>)
     private companion object {
+        val signalResult = Regex("([0-9]+) (EPERM\\(1\\)|EACCES\\(13\\)|EINVAL\\(22\\)|unavailable|stat-unreadable)")
         fun packages(apt: String, apk: String = apt, pacman: String = apt, dnf: String = apt) = mapOf("apt" to apt, "apk" to apk, "pacman" to pacman, "dnf" to dnf)
         val tools = listOf(
             Tool("git", "Git", "account_tree", "git", "git --version", packages("git")),
@@ -1580,15 +1680,18 @@ internal class TrackedProcess(
         } catch (failure: java.lang.reflect.InvocationTargetException) {
             val cause = failure.targetException
             val errno = runCatching { cause.javaClass.getField("errno").getInt(cause) }.getOrNull()
-            if (errno != 3) throw IllegalStateException("无法终止终端进程组", cause) // ESRCH: already exited.
+            if (errno != 3) throw IllegalStateException("Cannot signal PTY group: PID -$pid signal=${if (force) 9 else 15} errno=${errno ?: "unavailable"}")
         }
         Unit
     },
+    confirmLauncher: Boolean = false,
 ) {
     @Volatile var stopping = false
     val cleanupMutex = Mutex()
     var outputDrainer: Job? = null
-    val pid: Long? = rootIdentity?.first ?: findPid(process)
+    val launcherPid: Long? = findPid(process)?.takeIf { it > 0 }
+    val pid: Long? = rootIdentity?.first ?: launcherPid
+    private val launcherIdentity: Pair<Long, String>?
     private val identities = java.util.concurrent.ConcurrentHashMap<Long, String>()
     private var unverifiedRoot: Long? = if (rootIdentity == null) pid else null
     @Volatile private var processExited = !process.isAlive
@@ -1599,6 +1702,22 @@ internal class TrackedProcess(
     init {
         require(privilegedSnapshot == null || rootIdentity != null) { "Root 进程必须提供已验证身份" }
         if (rootIdentity != null) identities[rootIdentity.first] = rootIdentity.second
+        launcherIdentity = if (confirmLauncher) {
+            requireNotNull(privilegedSnapshot)
+            requireNotNull(rootIdentity)
+            val launcher = requireNotNull(launcherPid) { "无法识别 chroot 启动器 PID" }
+            check(process.isAlive) { "chroot 启动器在身份确认前退出 PID $launcher" }
+            val snapshot = privilegedSnapshot(listOf(launcher, rootIdentity.first).distinct())
+                .mapNotNull(::parseStat).associateBy { it.pid }
+            val held = snapshot[launcher]?.takeUnless { it.state == "Z" || it.state == "X" }
+            check(held != null && process.isAlive) { "无法确认 chroot 启动器身份 PID $launcher" }
+            val guest = snapshot[rootIdentity.first]
+            check(guest != null && guest.start == rootIdentity.second && guest.state != "Z" && guest.state != "X") {
+                "无法确认 chroot 客体身份 PID ${rootIdentity.first}"
+            }
+            acceptPrivilegedSnapshot(snapshot, System.nanoTime())
+            if (launcher == rootIdentity.first) null else launcher to held.start
+        } else null
         exitWatcher = ownerScope.launch(exitDispatcher) {
             try {
                 runInterruptible { process.waitFor() }
@@ -1609,8 +1728,10 @@ internal class TrackedProcess(
                 exitFailure = failure
             }
         }
-        try { refreshDescendants() } catch (failure: Throwable) { exitWatcher.cancel(); throw failure }
+        if (!confirmLauncher) try { refreshDescendants() } catch (failure: Throwable) { exitWatcher.cancel(); throw failure }
     }
+
+    fun liveLauncherIdentity(): Pair<Long, String>? = launcherIdentity?.takeIf { confirmOriginalIsAlive() }
 
     suspend fun awaitExit(): Int {
         exitWatcher.join()
@@ -1685,6 +1806,10 @@ internal class TrackedProcess(
         val now = System.nanoTime()
         if (!force && now - snapshotTime < 150_000_000) return
         val snapshot = inspector(identities.keys.toList()).mapNotNull(::parseStat).associateBy { it.pid }
+        acceptPrivilegedSnapshot(snapshot, now)
+    }
+
+    private fun acceptPrivilegedSnapshot(snapshot: Map<Long, ProcStat>, now: Long) {
         val accepted = identities.entries.filter { (pid, start) -> snapshot[pid]?.start == start }.map { it.key }.toMutableSet()
         var changed: Boolean
         do {
@@ -1693,7 +1818,7 @@ internal class TrackedProcess(
                 if (stat.parent in accepted && accepted.add(stat.pid)) { identities[stat.pid] = stat.start; changed = true }
             }
         } while (changed)
-        rootLive = accepted.filter { snapshot[it]?.state != "Z" }
+        rootLive = accepted.filter { val state = snapshot[it]?.state; state != "Z" && state != "X" }
         snapshotTime = now
     }
 

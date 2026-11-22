@@ -819,7 +819,12 @@ class OmpEventReducerTest {
         val oldId = reducer.state.feed.first().id
         reducer.accept("""{"type":"auto_compaction_end","aborted":false,"willRetry":false,"result":{"firstKeptEntryId":"entry-b","tokensAfter":10}}""")
         assertNull(reducer.state.compactedThroughId)
-        reducer.accept("""{"type":"response","command":"get_entries","success":true,"data":{"leafId":"entry-c","entries":[{"id":"entry-a","parentId":null,"type":"message","message":$old},{"id":"entry-b","parentId":"entry-a","type":"message","message":$kept},{"id":"entry-c","parentId":"entry-b","type":"compaction","firstKeptEntryId":"entry-b"}]}}""")
+        val metadata = DriverJson.parseToJsonElement("""[
+            {"id":"entry-a","parentId":null,"type":"message","role":"assistant","timestamp":1},
+            {"id":"entry-b","parentId":"entry-a","type":"message","role":"assistant","timestamp":2},
+            {"id":"entry-c","parentId":"entry-b","type":"compaction","firstKeptEntryId":"entry-b"}
+        ]""").jsonArray.map { it.jsonObject }
+        reducer.updateNativeCompaction(metadata, "entry-c")
         assertEquals(oldId, reducer.state.compactedThroughId)
         assertEquals("kept", reducer.state.feed.filterIsInstance<AssistantMessageItem>().last().markdownText)
     }

@@ -31,7 +31,7 @@ internal fun placeUserMessage(feed: List<FeedItem>, user: UserMessageItem, posit
  * snapshots replace blocks, while delta-only frames append. Tool callback content is also
  * accumulated, not a delta. Successful todo results expose `details.phases[].tasks`.
  * Only terminal `agent_end` finalizes feed nodes; `session_settled` only settles session status.
- * Durable compaction boundaries require `get_entries` ancestry; partially retained groups
+ * Durable compaction boundaries use native ancestry and lightweight message identities; partially retained groups
  * remain visible rather than losing content.
  *
  * Native UI card ids retain request ids; ask questions retain their own ids and option metadata.
@@ -65,8 +65,23 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
     private val userFeedIds = mutableMapOf<String, String>()
     private val userPositions = linkedMapOf<String, UserMessagePosition>()
     private val positionTails = mutableMapOf<UserMessagePosition, String>()
+    private val nativeMessages = linkedMapOf<String, String>()
+    private val archivedNativeEntries = linkedMapOf<String, String>()
     private val entries = linkedMapOf<String, JsonObject>()
     private var leafEntryId: String? = null
+    private var nativeReplay: NativeReplay? = null
+    private data class NativeReplay(
+        val priorMessages: Map<MessageIdentity, List<Map.Entry<String, JsonObject>>>,
+        val priorNativeMessages: Map<String, String>,
+        val priorUsers: Map<String, UserMessageItem>,
+        val priorUserFeedIds: Map<String, String>,
+        val matched: MutableSet<String> = hashSetOf(),
+        val askCalls: MutableMap<String, JsonObject> = hashMapOf(),
+        var cursor: String? = null,
+    )
+    private data class MessageIdentity(val role: String?, val timestamp: Long?, val responseId: String?, val toolCallId: String?)
+    private fun messageIdentity(message: JsonObject) = MessageIdentity(message.string("role"), message.number("timestamp"),
+        message.string("responseId"), message.string("toolCallId"))
     private var firstKeptEntryId: String? = null
     private var withdrawnQueue = emptyList<QueuedPrompt>()
     private val consumedQueue = mutableListOf<QueuedPrompt>()
@@ -97,6 +112,7 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
         var intent: String? = null,
         var details: JsonObject? = null,
         var diff: String? = null,
+        var archivedResult: ArchivedRecordItem? = null,
         var added: Int = 0,
         var removed: Int = 0,
     )
@@ -130,13 +146,24 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
         val feed = allItems(state.feed).associateBy { it.id }
         return buildMap {
             records.forEach { entry ->
-                val message = entry["message"] as? JsonObject ?: return@forEach
                 val entryId = entry.string("id") ?: return@forEach
+                val known = nativeFeedItemsForEntry(entryId) { feed }
+                if (known.isNotEmpty()) {
+                    put(entryId, known)
+                    return@forEach
+                }
+                val message = entry.obj("message")
                 val explicit = entry.string("messageId")?.let(::wireMessage)
-                val match = unused.firstOrNull { it.key == explicit } ?: unused.firstOrNull { it.value == message }
+                val match = unused.firstOrNull { it.key == explicit } ?: if (message != null) {
+                    unused.firstOrNull { it.value == message }
+                } else {
+                    val identity = messageIdentity(entry)
+                    if (identity.responseId != null || identity.toolCallId != null)
+                        unused.singleOrNull { messageIdentity(it.value) == identity } else null
+                }
                 if (match != null) {
                     unused.remove(match)
-                    val targets = nativeFeedTargets(match.key, message, feed)
+                    val targets = nativeFeedTargets(match.key, match.value, feed)
                     if (targets.isNotEmpty()) put(entryId, targets)
                 }
             }
@@ -147,6 +174,24 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
     internal fun nativeMessageForFeedItem(feedItemId: String): JsonObject? {
         val feed = allItems(state.feed).associateBy { it.id }
         return messages.entries.firstOrNull { (id, message) -> feedItemId in nativeFeedTargets(id, message, feed) }?.value
+    }
+
+    internal fun nativeFeedItemForEntry(entryId: String): String? = nativeFeedItemsForEntry(entryId).firstOrNull()
+
+    internal fun nativeEntryIdForFeedItem(feedItemId: String): String? {
+        archivedNativeEntries.entries.firstOrNull { it.value == feedItemId }?.let { return it.key }
+        val feed = allItems(state.feed).associateBy { it.id }
+        return nativeMessages.entries.firstOrNull { (_, messageId) ->
+            messages[messageId]?.let { feedItemId in nativeFeedTargets(messageId, it, feed) } ?: (messageId == feedItemId)
+        }?.key
+    }
+
+    private inline fun nativeFeedItemsForEntry(entryId: String, feed: () -> Map<String, FeedItem> = { allItems(state.feed).associateBy { it.id } }): List<String> {
+        archivedNativeEntries[entryId]?.let { return listOf(it) }
+        val id = nativeMessages[entryId] ?: return emptyList()
+        val message = messages[id]
+        return if (message != null) nativeFeedTargets(id, message, feed())
+            else listOfNotNull(id.takeIf { item(it) != null })
     }
 
 
@@ -186,14 +231,9 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
         nativeEntryFeedIds(records).forEach { (entryId, feedId) -> originalUserText[feedId]?.let { put(entryId, it) } }
     }
 
-    /** Rebuild only the selected ancestry; the caller journals the complete tree before applying. */
+    /** Compatibility for replaying the old journal action (the tree itself is no longer transferred). */
     internal fun restoreNativeBranch(records: List<JsonObject>, leafId: String?) {
-        val previousIds = nativeEntryFeedIds(records)
-        val previousUsers = allItems(state.feed).filterIsInstance<UserMessageItem>().associateBy { it.id }
         val byId = records.associateBy { it.string("id") }
-        val nativeCalls = records.asSequence().mapNotNull { it.obj("message") }
-            .flatMap { it.array("content").orEmpty().asSequence() }.mapNotNull { it as? JsonObject }
-            .filter { it.string("type") == "toolCall" }.associateBy { it.string("id").orEmpty() }
         val branch = mutableListOf<JsonObject>()
         val visited = hashSetOf<String>()
         var cursor = leafId
@@ -202,48 +242,133 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
             branch.add(entry)
             cursor = entry.string("parentId")
         }
+        if (cursor != null) return
+        beginNativeBranch()
+        branch.asReversed().forEach(::appendNativeBranchEntry)
+        finishNativeBranch(leafId)
+    }
+
+    /** The pool verifies and journals the pinned artifact before applying the root-to-leaf entries. */
+    internal fun beginNativeBranch() {
+        nativeReplay = NativeReplay(messages.entries.map { java.util.AbstractMap.SimpleImmutableEntry(it.key, it.value) }
+            .groupBy { messageIdentity(it.value) }, nativeMessages.toMap(),
+            allItems(state.feed).filterIsInstance<UserMessageItem>().associateBy { it.id }, userFeedIds.toMap())
         currentMessage = null; messageStack.clear(); messages.clear(); completedBlocks.clear()
         blockStartedAt.clear(); usageByMessage.clear(); reconciledUsers.clear(); userFeedIds.clear()
         userPositions.clear(); positionTails.clear(); tools.clear(); argumentDeltas.clear()
-        askFeedByTool.clear()
-        entries.clear(); records.forEach { record -> record.string("id")?.let { entries[it] = record } }
+        askFeedByTool.clear(); nativeMessages.clear(); archivedNativeEntries.clear(); entries.clear()
+        leafEntryId = null; firstKeptEntryId = null
         activeGroup = null; activeTitle = null; startedAt = null; runError = null; aborted = false
         planId = null; planSteps = emptyList(); planAfterUser = false
         state = state.copy(feed = emptyList(), compactedThroughId = null, status = SessionStatus.IDLE,
             error = null, usage = UsageInfo(), addedLines = 0, removedLines = 0, actionText = "准备就绪")
-        branch.asReversed().forEach { entry ->
-            val message = entry.obj("message")
-            if (message != null) {
-                val entryId = entry.string("id").orEmpty()
-                val old = previousIds[entryId]
-                val messageId = when {
-                    message.string("role") == "user" && old != null -> old
-                    entry.string("messageId") != null -> wireMessage(entry.string("messageId").orEmpty())
-                    message.string("role") == "assistant" && old?.contains(":block:") == true -> old.substringBeforeLast(":block:")
-                    else -> "native:$entryId"
-                }
-                if (message.string("role") == "user") previousUsers[old]?.let { previous ->
-                    rememberAttachmentPrompt(messageId, originalUserText[previous.id] ?: previous.text, previous.attachments,
-                        contentText(message["content"]))
-                }
-                snapshot(messageId, message, true, historical = true)
-                if (message.string("role") == "user") {
-                    val user = item(messageId) as? UserMessageItem
-                    val previous = previousUsers[old]
-                    if (user != null) put(user.copy(attachments = previous?.attachments?.takeIf { it.isNotEmpty() } ?: user.attachments,
-                        timestamp = previous?.timestamp ?: user.timestamp))
-                }
-                nativeHistoricalAsk(entry, nativeCalls)?.let(::put)
-            } else when (entry.string("type")) {
-                "compaction", "branch_summary" -> entry.string("summary")?.let {
-                    put(AssistantMessageItem("native:${entry.string("id")}", it))
-                }
-            }
+    }
+
+    private fun rememberNativeEntry(entry: JsonObject): Pair<NativeReplay, String> {
+        val replay = checkNotNull(nativeReplay) { "未开始原生历史重放" }
+        val id = checkNotNull(entry.string("id")) { "原生历史条目缺少 ID" }
+        check(entry.string("parentId") == replay.cursor && !entries.containsKey(id)) { "原生历史祖先顺序不匹配" }
+        replay.cursor = id
+        entries[id] = nativeEntryMetadata(entry)
+        return replay to id
+    }
+
+    internal fun appendNativeBranchEntry(entry: JsonObject) {
+        val (replay, id) = rememberNativeEntry(entry)
+        val message = entry.obj("message")
+        if (message != null) restoreNativeMessage(replay, id, entry, message)
+        else if (entry.string("type") in setOf("compaction", "branch_summary")) entry.string("summary")?.let {
+            val messageId = "native:$id"
+            nativeMessages[id] = messageId
+            put(AssistantMessageItem(messageId, it))
         }
+    }
+
+    internal fun appendArchivedNativeEntry(metadata: JsonObject, record: ArchivedRecordItem) {
+        val (replay, id) = rememberNativeEntry(metadata)
+        val role = metadata.string("role")
+        if (role == "user") closeGroup(NodeStatus.OK)
+        metadata.obj("projection")?.takeIf { role != "user" || it["content"] != null }?.let { message ->
+            restoreNativeMessage(replay, id, metadata, message)
+        }
+        val tool = if (role == "toolResult") attachArchivedResult(metadata.string("toolCallId"), record) else null
+        if (tool == null) put(record, groupWithTodo = role == "assistant", historical = true)
+        archivedNativeEntries[id] = tool ?: record.id
+    }
+
+    internal fun showArchivedFrame(frame: JsonObject, record: ArchivedRecordItem) {
+        val toolCall = frame.string("toolCallId")
+        if (frame.string("type") == "tool_execution_end" && attachArchivedResult(toolCall, record) != null) return
+        val stableId = when {
+            toolCall != null -> "omp:$generation:archive-tool:$toolCall"
+            frame.string("messageId") != null -> "${wireMessage(frame.string("messageId")!!)}:archive"
+            else -> record.id
+        }
+        put(record.copy(id = stableId), groupWithTodo = true)
+    }
+
+    private fun attachArchivedResult(callId: String?, archive: ArchivedRecordItem): String? {
+        val record = tools["omp:$generation:tool:$callId"] ?: return null
+        val node = item(record.id) as? ToolNodeItem ?: return null
+        record.archivedResult = archive
+        put(node.copy(archivedResult = archive))
+        return node.id
+    }
+
+    internal fun restoreArchivedMessage(message: JsonObject, record: ArchivedRecordItem, historical: Boolean) {
+        if (message.string("role") != "user" || message["content"] != null) restoreMessageFromSnapshot(message, historical)
+        if (message.string("role") != "toolResult" || attachArchivedResult(message.string("toolCallId"), record) == null) {
+            showArchivedFrame(message, record)
+        }
+    }
+
+    private fun restoreNativeMessage(replay: NativeReplay, entryId: String, entry: JsonObject, message: JsonObject) {
+        val prior = replay.priorNativeMessages[entryId] ?: replay.priorMessages[messageIdentity(message)]
+            ?.firstOrNull { it.key !in replay.matched && sameMessage(it.value, message) }?.key
+        if (prior != null) replay.matched.add(prior)
+        val role = message.string("role")
+        val previous = if (role == "user" && prior != null) replay.priorUsers[replay.priorUserFeedIds[prior] ?: prior] else null
+        val messageId = previous?.id ?: entry.string("messageId")?.let(::wireMessage) ?: prior ?: "native:$entryId"
+        nativeMessages[entryId] = messageId
+        previous?.let {
+            rememberAttachmentPrompt(messageId, originalUserText[it.id] ?: it.text, it.attachments, contentText(message["content"]))
+        }
+        snapshot(messageId, message, true, historical = true)
+        if (previous != null) (item(messageId) as? UserMessageItem)?.let { user ->
+            put(user.copy(attachments = previous.attachments.ifEmpty { user.attachments }, timestamp = previous.timestamp))
+        }
+        if (role == "assistant") message.array("content").orEmpty().forEach { block ->
+            val call = block.asObject()
+            if (call?.string("type") == "toolCall" && call.string("name").equals("ask", ignoreCase = true))
+                call.string("id")?.let { replay.askCalls[it] = call }
+        }
+        nativeHistoricalAsk(buildJsonObject { put("message", message) }, replay.askCalls)?.let(::put)
+    }
+
+    internal fun finishNativeBranch(leafId: String?) {
+        check(checkNotNull(nativeReplay).cursor == leafId) { "原生历史重放叶节点不匹配" }
+        nativeReplay = null
         closeGroup(NodeStatus.OK)
         leafEntryId = leafId
+        firstKeptEntryId = entries.values.lastOrNull { it.string("type") == "compaction" }?.string("firstKeptEntryId")
         markCompactedBoundary()
         state = state.copy(status = SessionStatus.IDLE, actionText = "准备就绪")
+    }
+
+    internal fun updateNativeCompaction(records: List<JsonObject>, leafId: String?) {
+        entries.clear()
+        records.forEach { entry -> entry.string("id")?.let { entries[it] = entry } }
+        leafEntryId = leafId
+        firstKeptEntryId = records.lastOrNull { it.string("type") == "compaction" }?.string("firstKeptEntryId")
+        markCompactedBoundary()
+    }
+
+    private fun nativeEntryMetadata(entry: JsonObject): JsonObject {
+        val message = entry.obj("message")
+        return buildJsonObject {
+            for (key in listOf("id", "parentId", "type", "messageId", "firstKeptEntryId")) entry[key]?.let { put(key, it) }
+            for (key in listOf("role", "timestamp", "responseId", "toolCallId")) (message?.get(key) ?: entry[key])?.let { put(key, it) }
+        }
     }
 
     internal fun currentUserPosition(): UserMessagePosition {
@@ -441,10 +566,10 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
                         reconciledUsers.add(id)
                         userFeedIds[id] = existing.id
                     } else if (id !in reconciledUsers) {
-                        val index = consumedQueue.indexOfFirst { (wireUserText[it.id] ?: it.text) == wireText }
-                        val queued = if (index >= 0) consumedQueue.removeAt(index) else state.queuedPrompts.firstOrNull {
+                        val index = if (nativeReplay == null) consumedQueue.indexOfFirst { (wireUserText[it.id] ?: it.text) == wireText } else -1
+                        val queued = if (index >= 0) consumedQueue.removeAt(index) else if (nativeReplay == null) state.queuedPrompts.firstOrNull {
                             (wireUserText[it.id] ?: it.text) == wireText
-                        }
+                        } else null
                         // A pipe failure may be followed by native admission. Keep the original
                         // identity so recovery cannot offer an already accepted request again.
                         val uncertain = if (queued == null) state.failedPrompts.firstOrNull {
@@ -670,7 +795,7 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
             startedAtMillis = record.startedAt,
             codeLanguage = if (diff != null) "diff" else details?.string("language") ?: record.args.string("language"),
             codePath = codePath, codeInterpreter = interpreter, codeText = codeText,
-            resultText = output.takeIf { it.isNotEmpty() && it != codeText })
+            resultText = output.takeIf { it.isNotEmpty() && it != codeText }, archivedResult = record.archivedResult)
     }
 
     private fun pathPreview(path: String, added: Int? = null, removed: Int? = null): ToolPreview.MidPath {
@@ -840,11 +965,9 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
         when (frame.string("command")) {
             "get_available_commands" -> availableCommands(data)
             "get_entries" -> {
-                data.array("entries")?.forEach { entry -> entry.asObject()?.let { value ->
-                    value.string("id")?.let { entries[it] = value }
-                } }
-                leafEntryId = data.string("leafId")
-                markCompactedBoundary()
+                // Compatibility with compactable history already recorded in old journals.
+                val records = data.array("entries").orEmpty().mapNotNull { it.asObject() }
+                updateNativeCompaction(records.map(::nativeEntryMetadata), data.string("leafId"))
             }
             "abort_and_restore_queue" -> {
                 val available = (state.queuedPrompts + withdrawnQueue + consumedQueue).distinctBy { it.id }.toMutableList()
@@ -951,9 +1074,13 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
     private fun reconcileEndMessages(frame: JsonObject) {
         frame.array("messages")?.forEach { element ->
             val message = element.asObject() ?: return@forEach
-            val matching = messages.entries.lastOrNull { sameMessage(it.value, message) }?.key
-            snapshot(matching ?: generated("message"), message, true)
+            restoreMessageFromSnapshot(message, historical = false)
         }
+    }
+
+    internal fun restoreMessageFromSnapshot(message: JsonObject, historical: Boolean) {
+        val matching = messages.entries.lastOrNull { sameMessage(it.value, message) }?.key
+        if (matching == null || !historical) snapshot(matching ?: generated("message"), message, true, historical)
     }
 
     private fun compactionResult(result: JsonObject) {
@@ -962,11 +1089,16 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
     }
 
     private fun markCompactedBoundary() {
-        val firstKept = firstKeptEntryId ?: return
+        val firstKept = firstKeptEntryId
+        if (firstKept == null) {
+            state = state.copy(compactedThroughId = null)
+            return
+        }
         val branch = mutableListOf<JsonObject>()
         val visited = mutableSetOf<String>()
         var cursor = leafEntryId
-        while (cursor != null && visited.add(cursor)) {
+        while (cursor != null) {
+            if (!visited.add(cursor)) return
             val entry = entries[cursor] ?: return
             branch.add(entry)
             cursor = entry.string("parentId")
@@ -974,25 +1106,37 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
         branch.reverse()
         val keptIndex = branch.indexOfFirst { it.string("id") == firstKept }
         if (keptIndex < 0) return
+        val candidates = messages.entries.groupBy { messageIdentity(it.value) }
+        val branchIdentities = branch.groupingBy(::messageIdentity).eachCount()
+        val toolResults = branch.mapNotNullTo(hashSetOf()) { it.string("toolCallId") }
+        val feed = allItems(state.feed).associateBy { it.id }
         val compactedIds = mutableSetOf<String>()
-        branch.take(keptIndex).forEach { entry ->
-            val message = entry.obj("message") ?: return@forEach
-            val match = messages.entries.lastOrNull { sameMessage(it.value, message) } ?: return@forEach
-            val id = match.key
-            when (message.string("role")) {
-                "user" -> compactedIds.add(userFeedIds[id] ?: id)
-                "assistant" -> message.array("content")?.forEachIndexed { index, element ->
-                    val type = element.asObject()?.string("type")
-                    if (type == "text" || type == "thinking" || type == "image") compactedIds.add(blockId(id, index))
-                    element.asObject()?.takeIf { it.string("type") == "toolCall" }?.string("id")?.let { callId ->
-                        if (branch.none { it.obj("message")?.string("toolCallId") == callId }) {
-                            compactedIds.add("${id.substringBefore(":message:")}:tool:$callId")
-                        }
+        for (index in 0 until keptIndex) {
+            val entry = branch[index]
+            val entryId = entry.string("id") ?: continue
+            archivedNativeEntries[entryId]?.let { compactedIds.add(it) }
+            val identity = messageIdentity(entry)
+            // Never compact against an ambiguous approximate match (e.g. repeated timestamps).
+            val messageId = nativeMessages[entryId] ?: entry.string("messageId")?.let(::wireMessage)?.takeIf(messages::containsKey)
+                ?: candidates[identity]?.singleOrNull()?.key?.takeIf {
+                    branchIdentities[identity] == 1 && (identity.timestamp != null || identity.responseId != null || identity.toolCallId != null)
+                } ?: continue
+            val message = messages[messageId]
+            if (message == null) {
+                if (messageId in feed) compactedIds.add(messageId)
+                continue
+            }
+            if (message.string("role") == "assistant") message.array("content").orEmpty().forEachIndexed { blockIndex, element ->
+                val block = element.asObject() ?: return@forEachIndexed
+                when (block.string("type")) {
+                    "text", "thinking", "image" -> compactedIds.add(blockId(messageId, blockIndex))
+                    "toolCall" -> block.string("id")?.takeIf { it !in toolResults }?.let { callId ->
+                        compactedIds.add("omp:$generation:tool:$callId")
+                        askFeedByTool[callId]?.let { compactedIds.add(it) }
+                        compactedIds.add("history:ask:$callId")
                     }
                 }
-                "toolResult" -> message.string("toolCallId")?.let { compactedIds.add("${id.substringBefore(":message:")}:tool:$it") }
-                else -> compactedIds.add(id)
-            }
+            } else compactedIds.addAll(nativeFeedTargets(messageId, message, feed))
         }
         // A group containing a retained child stays visible in full; never hide retained content.
         var boundary: String? = null
@@ -1003,7 +1147,7 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
             if (!compacted) break
             boundary = node.id
         }
-        if (boundary != null) state = state.copy(compactedThroughId = boundary)
+        state = state.copy(compactedThroughId = boundary)
     }
 
     private fun sameMessage(prior: JsonObject, message: JsonObject): Boolean =

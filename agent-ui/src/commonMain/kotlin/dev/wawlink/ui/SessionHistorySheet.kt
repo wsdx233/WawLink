@@ -373,8 +373,13 @@ fun SessionHistorySheet(
                     error?.let { HistoryBanner(it, error = true) }
                     HistoryDetailContent(explorer, node, HistoryDetailKind.ASK) { loaded ->
                     val ask = loaded.ask
+                    val archives = loaded.feed.filterIsInstance<ArchivedRecordItem>()
                     if (ask == null || ask.questions.isEmpty()) {
-                        HistoryBanner("原问题和完整选项没有保存下来，不能重新回答。仍可查看原始记录和原答案。", error = true)
+                        if (archives.isEmpty()) HistoryBanner("原问题和完整选项没有保存下来，不能重新回答。仍可查看原始记录和原答案。", error = true)
+                        else {
+                            HistoryBanner("原始记录过大，无法在此重新回答。", warning = true)
+                            archives.forEach { ArchivedRecordNode(it) }
+                        }
                     } else {
                         val form = remember(node.id, ask) { ask.copy(id = "history-reanswer:${history.sessionId}:${node.id}", answers = null, cancelled = false) }
                         val formController = remember(controller, form.id) {
@@ -884,7 +889,9 @@ private fun HistoryPreview(explorer: SessionExplorer, node: SessionHistoryNode, 
             HistoryDetailContent(explorer, node, if (raw) HistoryDetailKind.RAW else HistoryDetailKind.PREVIEW) { loaded ->
                 val ask = loaded.ask
                 if (raw) {
-                    if (loaded.rawRecord.isBlank()) HistoryBanner("原生没有返回这条节点的原始记录。", error = true)
+                    val archives = loaded.feed.filterIsInstance<ArchivedRecordItem>()
+                    if (archives.isNotEmpty()) archives.forEach { ArchivedRecordNode(it) }
+                    else if (loaded.rawRecord.isBlank()) HistoryBanner("原生没有返回这条节点的原始记录。", error = true)
                     else {
                         TextButton({ onDetail(FeedDetail(node.id, "原始记录", loaded.rawRecord, "json")) }) { Symbol("open_in_full", size = 20.dp); Spacer(Modifier.width(8.dp)); Text("全屏查看原始记录") }
                         SelectionContainer { HighlightedCode(loaded.rawRecord, "json", fontSize = 15.sp, lineHeight = 25.5.sp) }
@@ -1097,7 +1104,9 @@ private fun HistoryTurns(explorer: SessionExplorer, path: List<SessionHistoryNod
     HistorySurface("复制", onDismiss, full = true) {
         Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
             if (assistant != null) HistoryDetailContent(explorer, assistant, HistoryDetailKind.COPY) { loaded ->
-                HistoryQuickCopy(loaded.copyBlocks, onCopy, onOpen)
+                val archives = loaded.feed.filterIsInstance<ArchivedRecordItem>()
+                archives.forEach { ArchivedRecordNode(it) }
+                if (archives.isEmpty() || loaded.copyBlocks.isNotEmpty()) HistoryQuickCopy(loaded.copyBlocks, onCopy, onOpen)
             } else HistoryQuickCopy(emptyList(), onCopy, onOpen)
             error?.let { HistoryBanner(it, error = true) }; notice?.let { HistoryBanner(it) }
             Text("选择一条消息", Modifier.padding(vertical = 12.dp), color = LocalAgentColors.current.primary, fontSize = 16.sp, fontWeight = FontWeight.Medium)
@@ -1129,11 +1138,13 @@ private fun HistoryBlocks(explorer: SessionExplorer, node: SessionHistoryNode, o
     HistorySurface("复制内容", onDismiss, full = true) {
         HistoryDetailContent(explorer, node, HistoryDetailKind.COPY) { loaded ->
         val blocks = loaded.copyBlocks
+        val archives = loaded.feed.filterIsInstance<ArchivedRecordItem>()
         LazyColumn(Modifier.fillMaxSize().padding(horizontal = 20.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
             item {
                 error?.let { HistoryBanner(it, error = true) }; notice?.let { HistoryBanner(it) }
             }
-            if (blocks.isEmpty()) item { HistoryEmpty("content_paste_off", "这条消息没有可复制的文本") }
+            if (blocks.isEmpty() && archives.isEmpty()) item { HistoryEmpty("content_paste_off", "这条消息没有可复制的文本") }
+            items(archives, key = { it.id }) { ArchivedRecordNode(it) }
             items(blocks.size) { index ->
                 val block = blocks[index]
                 Surface(color = LocalAgentColors.current.surfaceContainerLow, shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {

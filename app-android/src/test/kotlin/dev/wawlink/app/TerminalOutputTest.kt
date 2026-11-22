@@ -50,7 +50,7 @@ class TerminalOutputTest {
             if (method.name == "onSessionFinished") finished++
             if (method.returnType == Int::class.javaPrimitiveType) 0 else null
         } as TerminalSessionClient
-        val terminal = TerminalSession(process, 42, { _, _, _, _ -> }, 100, client)
+        val terminal = TerminalSession(process, 42, { _, _, _, _ -> }, 100, client) { error("Unexpected terminal close request") }
         val main = shadowOf(Looper.getMainLooper())
         terminal.updateSize(80, 24, 8, 16)
         fun awaitThread(thread: CompletableFuture<Thread>) {

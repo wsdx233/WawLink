@@ -429,16 +429,27 @@ class AppCoordinator(val runtime: ContainerRuntime, val pool: OmpProcessPool, va
                 terminalFailure = failure
                 throw failure
             } finally {
-                try {
-                    if (!exited) terminal?.let { runtime.closeProcess(containerId, it.process) }
-                } catch (cleanup: Exception) {
-                    val primary = terminalFailure
-                    if (primary == null) throw cleanup
-                    if (primary !== cleanup) primary.addSuppressed(cleanup)
-                } finally {
-                    permit?.close()
+                withContext(NonCancellable) {
+                    var cleanupFailure: Exception? = null
+                    try {
+                        // Natural exit keeps its output attached. The runtime retains the package
+                        // lease until the launcher and verified guest tree have actually exited.
+                        if (!exited) terminal?.let { runtime.closeProcess(containerId, it.process) }
+                    } catch (failure: Exception) {
+                        cleanupFailure = failure
+                    }
+                    try { permit?.close() } catch (failure: Exception) {
+                        val prior = cleanupFailure
+                        if (prior == null) cleanupFailure = failure else if (prior !== failure) prior.addSuppressed(failure)
+                    }
+                    cleanupFailure?.let { failure ->
+                        val primary = terminalFailure
+                        if (primary == null) throw failure
+                        if (primary !== failure) primary.addSuppressed(failure)
+                    }
                 }
             }
+            currentCoroutineContext().ensureActive()
             if (interrupted()) throw CancellationException("容器已停止或重新启动")
             check(exit == 0) { "OMP 安装未完成（退出码 $exit），请查看终端输出。" }
             val check = withContainerFileOperation(runtime, containerId, stopGeneration, runningOnly = true, expectedRunGeneration = runGeneration) {

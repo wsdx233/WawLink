@@ -41,7 +41,7 @@ private class InstallerEmulator(transport: TerminalSession) {
     private var attached: TerminalSessionClient? = null
     private val emulator = EmulatorSession(transport.process, transport.processId.toInt(), { columns, rows, width, height ->
         target.get()?.resize(columns, rows, width, height)
-    }, 10_000, DetachedTerminalClient)
+    }, 10_000, DetachedTerminalClient, { target.get()?.close() })
 
     fun attach(client: TerminalSessionClient): EmulatorSession = emulator.also {
         attached = client
@@ -108,7 +108,7 @@ private class AndroidTerminalController(context: Context, private val transport:
     val host = LinearLayout(context)
     private val keyBar = LinearLayout(context)
     private val keySpacer = View(context)
-    private val emulator = retained?.attach(this) ?: EmulatorSession(transport.process, transport.processId.toInt(), transport::resize, 10_000, this)
+    private val emulator = retained?.attach(this) ?: EmulatorSession(transport.process, transport.processId.toInt(), transport::resize, 10_000, this, transport::close)
     private val windowFocusListener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { focused ->
         if (focused) view.post { connectInput() } else view.setTerminalCursorBlinkerState(false, false)
     }

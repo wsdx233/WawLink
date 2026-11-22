@@ -14,6 +14,7 @@ internal object ChrootProcessCleanup {
             # wawlink-chroot-process-cleanup
             set -eu
             set -f
+            export LC_ALL=C
             root=${shellQuote(root.path.trimEnd('/'))}
             proc=${shellQuote(procRoot.path)}
             fail() { printf '%s\n' "无法安全回收 chroot 进程：${'$'}*" >&2; exit 1; }
@@ -78,9 +79,15 @@ internal object ChrootProcessCleanup {
             signal_all() {
                 for identity in ${'$'}candidates; do
                     matches || continue
-                    kill -"${'$'}signal" "${'$'}pid" 2>/dev/null || {
-                        matches || continue
-                        fail "${'$'}signal 失败 PID ${'$'}pid"
+                    if msg=${'$'}(kill -"${'$'}signal" "${'$'}pid" 2>&1); then :; else
+                        case "${'$'}msg" in
+                            *'No such process'*) continue ;;
+                            *'Operation not permitted'*) errno='EPERM(1)' ;;
+                            *'Permission denied'*) errno='EACCES(13)' ;;
+                            *'Invalid argument'*) errno='EINVAL(22)' ;;
+                            *) errno='unavailable' ;;
+                        esac
+                        fail "PID ${'$'}pid signal=${'$'}signal errno=${'$'}errno"
                     }
                 done
             }

@@ -212,11 +212,16 @@ internal class OmpFileSession(
         finally { cleanup("readClose", token, failure) }
         return true
     }
-    suspend fun readBytes(path: String): ByteArray? {
+    suspend fun copyTo(path: String, output: java.io.OutputStream): Boolean = read(path) { output.write(it) }
+
+    suspend fun readBytes(path: String, maxBytes: Int = Int.MAX_VALUE): ByteArray? {
         val bytes = ByteArrayOutputStream()
-        return if (read(path) { bytes.write(it) }) bytes.toByteArray() else null
+        return if (read(path) {
+            check(it.size <= maxBytes - bytes.size()) { "客体文件超过读取上限" }
+            bytes.write(it)
+        }) bytes.toByteArray() else null
     }
-    suspend fun readText(path: String): String? = readBytes(path)?.let { bytes ->
+    suspend fun readText(path: String, maxBytes: Int = Int.MAX_VALUE): String? = readBytes(path, maxBytes)?.let { bytes ->
         Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
             .decode(java.nio.ByteBuffer.wrap(bytes)).toString()
     }
@@ -267,7 +272,7 @@ internal class OmpFileSession(
     }
     suspend fun awaitResponse(directory: String, requestId: String, instance: String, timeoutMs: Long): JsonObject {
         request("awaitResponse", mapOf("directory" to directory, "requestId" to requestId, "instance" to instance, "timeoutMs" to timeoutMs))
-        val value = readText("$directory/response-$requestId.json") ?: throw OmpGuestFileException("ENOENT", directory)
+        val value = readText("$directory/response-$requestId.json", OMP_INLINE_RECORD_BYTES) ?: throw OmpGuestFileException("ENOENT", directory)
         return DriverJson.parseToJsonElement(value).jsonObject.also { check(it["instance"]?.jsonPrimitive?.content == instance) { "会话文件响应实例已过期" } }
     }
 }

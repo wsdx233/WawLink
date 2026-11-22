@@ -530,7 +530,8 @@ internal class RuntimeEngines(
     fun rootSnapshot(pids: List<Long>): List<String> {
         if (pids.isEmpty()) return emptyList()
         require(pids.all { it > 0 }) { "进程 PID 无效" }
-        return rootCommand("""
+        val script = """
+            # wawlink-root-process
             queue="${pids.joinToString(" ")}"
             seen=" "
             while [ -n "${'$'}queue" ]; do
@@ -556,7 +557,16 @@ internal class RuntimeEngines(
                     fi
                 done
             done
-        """.trimIndent()).lineSequence().filter { it.isNotBlank() }.toList()
+            printf '%s\n' 'wawlink-snapshot-complete'
+        """.trimIndent()
+        val output = try { rootCommand(script) } catch (_: Exception) {
+            error("无法安全读取已跟踪的 Root 进程：PID ${pids.joinToString()}")
+        }
+        val rows = output.lineSequence().filter { it.isNotBlank() }.toList()
+        check(rows.lastOrNull() == "wawlink-snapshot-complete") {
+            "无法确认 Root 进程身份快照：PID ${pids.joinToString()}"
+        }
+        return rows.dropLast(1)
     }
 
     private enum class RootCommandStage(val label: String, val timeout: Long = 45, val maxOutputBytes: Int = 4 * 1024 * 1024) {
@@ -564,6 +574,7 @@ internal class RuntimeEngines(
         SIZE_SCAN("Rootfs体积扫描", 300, 256 * 1024 * 1024),
         OWNERSHIP_MIGRATION("属主迁移"),
         PERMISSION_CHECK("Root权限检查"),
+        PROCESS("进程身份或信号", 10),
         MOUNT("挂载"),
         OTHER("其他 Root 操作"),
     }
@@ -576,6 +587,7 @@ internal class RuntimeEngines(
             command.startsWith(ROOTFS_SIZE_SCAN_MARKER, first) -> RootCommandStage.SIZE_SCAN
             command.startsWith(ROOTFS_OWNERSHIP_MIGRATION_MARKER, first) -> RootCommandStage.OWNERSHIP_MIGRATION
             command.startsWith(ROOT_PERMISSION_CHECK_MARKER, first) -> RootCommandStage.PERMISSION_CHECK
+            command.startsWith("# wawlink-root-process", first) -> RootCommandStage.PROCESS
             command.contains("/proc/self/mountinfo") || command.contains("/proc/self/ns/mnt") || command.contains("mountpoint") || command.contains("mount ") || command.contains("umount ") -> RootCommandStage.MOUNT
             else -> RootCommandStage.OTHER
         }

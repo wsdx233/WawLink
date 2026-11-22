@@ -23,12 +23,21 @@ internal class OmpSessionExplorer(
     private val messageForChatItem: suspend (String) -> JsonObject?,
     private val prepareAttachments: suspend (String, List<AttachmentFile>, String) -> Triple<String, List<AttachmentFile>, JsonArray>,
     private val files: (String, String) -> Flow<List<WorkspaceFileItem>>,
+    private val nativeEntryIdForChatItem: suspend (String) -> String? = { null },
+    private val chatItemIdForNativeEntry: suspend (String) -> String? = { null },
+    private val archiveHistoryDetail: suspend (JsonObject) -> ArchivedRecordItem = { error("原生历史记录归档不可用") },
+    private val transferChildSnapshot: suspend (JsonObject, (OmpChildSnapshot) -> Unit) -> Unit = { parameters, consume ->
+        val result = request("explorer_agent_snapshot", parameters)
+        check(result["success"]?.jsonPrimitive?.booleanOrNull != false) { result.string("error", "读取子代理失败") }
+        consume(OmpChildSnapshot(result))
+    },
 ) : SessionExplorer {
     private val mutableHistory = MutableStateFlow(SessionHistoryState())
     override val history = mutableHistory.asStateFlow()
     private val mutableHub = MutableStateFlow(AgentHubState())
     override val hub = mutableHub.asStateFlow()
     private val historyMutex = Mutex()
+    private val historyMutationMutex = Mutex()
     private val hubMutex = Mutex()
     private val hubRequestLock = Any()
     private data class HubRequest(val revision: Long, val limit: Int, val query: AgentActivityQuery)
@@ -97,6 +106,7 @@ internal class OmpSessionExplorer(
         details[key]?.let { return@withLock it }
         val response = call("explorer_history_detail", buildJsonObject { put("entryId", entryId); put("version", node.version); put("kind", kind.name.lowercase()) })
         check(response.string("sessionId") == state.sessionId && response.string("entryId") == entryId && response.string("version") == node.version) { "历史详情已变化，请重新读取" }
+        val archived = response.optional("artifact")?.let { archiveHistoryDetail(response) }
         val entry = response.obj("entry")
         val calls = response.objects("calls").associateBy { it.string("id") }
         val detail = withContext(Dispatchers.Default) {
@@ -108,7 +118,8 @@ internal class OmpSessionExplorer(
             val text = if (entry == null) parsed.text else originalTexts(listOf(entry))[entryId] ?: response.optional("userText") ?: parsed.text
             val prompt = parsed.copy(text = text)
             SessionHistoryDetail(state.sessionId, entryId, node.version, text,
-                feed = if (kind == HistoryDetailKind.PREVIEW && entry != null) renderEntry(entry, calls, prompt) else emptyList(),
+                feed = if (archived != null) listOf(archived)
+                    else if (kind == HistoryDetailKind.PREVIEW && entry != null) renderEntry(entry, calls, prompt) else emptyList(),
                 rawRecord = response.string("rawRecord"),
                 copyBlocks = if (kind == HistoryDetailKind.COPY) copyBlocks(message, text) else emptyList(),
                 ask = if (kind == HistoryDetailKind.ASK || kind == HistoryDetailKind.PREVIEW) entry?.let { nativeHistoricalAsk(it, calls) } else null)
@@ -144,6 +155,7 @@ internal class OmpSessionExplorer(
     }
 
     override suspend fun entryIdForChatItem(chatItemId: String): String? {
+        nativeEntryIdForChatItem(chatItemId)?.let { return it }
         val message = messageForChatItem(chatItemId) ?: return null
         val response = call("explorer_history_find", buildJsonObject { put("message", message) })
         check(response.string("sessionId") == history.value.sessionId) { "消息所属会话已变化" }
@@ -151,6 +163,7 @@ internal class OmpSessionExplorer(
     }
 
     override suspend fun chatItemIdForEntry(entryId: String): String? {
+        chatItemIdForNativeEntry(entryId)?.let { return it }
         val sessionId = history.value.sessionId.ifBlank { hub.value.mainSessionId }
         val node = history.value.nodes.firstOrNull { it.id == entryId }
         val response = call("explorer_history_detail", buildJsonObject { put("entryId", entryId); node?.let { put("version", it.version) }; put("kind", "identity") })
@@ -159,9 +172,9 @@ internal class OmpSessionExplorer(
         return identities(listOf(entry))[entryId]?.firstOrNull()
     }
 
-    private suspend fun <T> historyOperation(block: suspend () -> T): T {
+    private suspend fun <T> historyOperation(block: suspend () -> T): T = historyMutationMutex.withLock {
         mutableHistory.update { it.copy(busy = true, error = null) }
-        try { return block() }
+        try { block() }
         catch (failure: Exception) {
             if (failure !is SessionNavigationCancelledException && failure !is CancellationException)
                 mutableHistory.update { it.copy(error = failure.message ?: "会话操作失败") }
@@ -179,7 +192,7 @@ internal class OmpSessionExplorer(
             put("entryId", entryId); put("summary", buildJsonObject { put("enabled", summary.enabled); put("instructions", summary.instructions) })
         })
         if (response["cancelled"]?.jsonPrimitive?.booleanOrNull == true) throw SessionNavigationCancelledException()
-        synchronize(call("explorer_history_branch"))
+        synchronize(response)
         refreshHistory()
         response.obj("prompt")?.let { prompt ->
             val restored = restoredPrompt(prompt)
@@ -192,7 +205,13 @@ internal class OmpSessionExplorer(
         val ordered = validateAskAnswers(card.questions, answers)
         val response = call("explorer_reanswer", buildJsonObject { put("entryId", entryId); put("answers", answersJson(ordered)) })
         if (response.bool("cancelled") == true) throw SessionNavigationCancelledException()
-        synchronize(call("explorer_history_branch"))
+        synchronize(response)
+        response.optional("resumeToken")?.let { token ->
+            call("explorer_resume_reanswer", buildJsonObject {
+                put("sessionId", response.string("sessionId")); put("instance", response.string("instance"))
+                put("leafId", response.getValue("leafId")); put("resumeToken", token)
+            })
+        }
         refreshHistory()
     }
 
@@ -260,6 +279,10 @@ internal class OmpSessionExplorer(
         return child
     }
 
+    internal fun ownsArchivedRecord(record: ArchivedRecordItem): Boolean = synchronized(children) {
+        children.values.any { child -> child.state.value.feed.flattenFeed().any { it == record || (it is ToolNodeItem && it.archivedResult == record) } }
+    }
+
     override suspend fun controlAgent(instanceKey: String, operation: RuntimeAgentOperation) {
         call("explorer_agent_control", buildJsonObject { put("instanceKey", instanceKey); put("operation", operation.name.lowercase()) })
         refreshHub()
@@ -282,7 +305,7 @@ internal class OmpSessionExplorer(
         @Volatile private var entryFeedIds: Map<String, String> = emptyMap()
         private val nativeEntries = linkedMapOf<String, JsonObject>()
         override fun feedItemIdForEntry(entryId: String): String? = entryFeedIds[entryId.removePrefix("entry:")]
-        private var valid = true
+        @Volatile private var valid = true
         private val uiRequests = linkedMapOf<String, JsonObject>()
         private var queueMetadata = emptyMap<String, JsonObject>()
         private val queuedInputs = mutableMapOf<String, RestoredSessionPrompt>()
@@ -305,44 +328,70 @@ internal class OmpSessionExplorer(
             return call(op, JsonObject(body + ("instanceKey" to JsonPrimitive(agent.instanceKey))))
         }
         suspend fun refresh() = mutex.withLock {
-            val result = childCall("explorer_agent_snapshot", buildJsonObject { cursor?.let { put("cursor", it) } })
+            check(valid) { "子代理实例已失效" }
+            transferChildSnapshot(buildJsonObject {
+                put("instanceKey", agent.instanceKey); cursor?.let { put("cursor", it) }
+            }, ::applySnapshot)
+        }
+        private fun applySnapshot(snapshot: OmpChildSnapshot) {
+            check(valid) { "子代理实例已失效" }
+            val result = snapshot.control
+            val requestRecords = snapshot.objects("requests")
+            val queuedRecords = snapshot.objects("queue")
+            val models = snapshot.objects("availableModels")
             if (result["reset"]?.jsonPrimitive?.booleanOrNull == true || cursor == null) {
                 reducer = OmpEventReducer(mutable.value.copy(feed = emptyList(), queuedPrompts = emptyList(), error = null, usage = UsageInfo()))
                 attachmentInputs.entries.forEachIndexed { index, (wire, prompt) -> reducer.rememberAttachmentPrompt("attachment-cache:$index", prompt.text, prompt.attachments, wire) }
                 uiRequests.clear()
-                val messageIds = result.obj("messageIds")
-                val entries = result.objects("entries").map { entry ->
-                    rememberBridgePrompt(entry)
-                    val messageId = messageIds?.get(entry.string("id"))
-                    if (messageId == null) entry else JsonObject(entry + ("messageId" to messageId))
-                }
                 nativeEntries.clear()
-                entries.forEach { nativeEntries[it.string("id")] = it }
-                if (entries.isNotEmpty()) reducer.restoreNativeBranch(entries, result.optional("leafId") ?: entries.lastOrNull()?.optional("id"))
-                else result.objects("messages").forEachIndexed { index, message ->
-                    reducer.reduce(buildJsonObject { put("type", "message_end"); put("messageId", message.optional("id") ?: "history:$index"); put("message", message) })
+                if (snapshot.onDisk) {
+                    reducer.beginNativeBranch()
+                    snapshot.each("entries") { entry, raw ->
+                        val id = entry.string("id")
+                        nativeEntries[id] = buildJsonObject { put("id", id) }
+                        if (raw == null) {
+                            rememberBridgePrompt(entry)
+                            reducer.appendNativeBranchEntry(entry)
+                        } else reducer.appendArchivedNativeEntry(entry, raw)
+                    }
+                    reducer.finishNativeBranch(result.optional("leafId"))
+                } else {
+                    val messageIds = result.obj("messageIds")
+                    val entries = result.objects("entries").map { entry ->
+                        val messageId = messageIds?.get(entry.string("id"))
+                        val presented = if (messageId == null) entry else JsonObject(entry + ("messageId" to messageId))
+                        rememberBridgePrompt(presented)
+                        presented
+                    }
+                    entries.forEach { nativeEntries[it.string("id")] = it }
+                    if (entries.isNotEmpty()) reducer.restoreNativeBranch(entries, result.optional("leafId") ?: entries.lastOrNull()?.optional("id"))
+                    else result.objects("messages").forEachIndexed { index, message ->
+                        reducer.reduce(buildJsonObject { put("type", "message_end"); put("messageId", message.optional("id") ?: "history:$index"); put("message", message) })
+                    }
                 }
             }
-            result.objects("events").forEach { event ->
+            snapshot.each("events") { event, raw ->
                 rememberBridgePrompt(event)
                 if (event.string("type") == "extension_ui_request") {
                     if (event.string("method") == "cancel") uiRequests.remove(event.string("targetId"))
                     else uiRequests[event.string("id")] = event
                 }
                 reducer.reduce(event)
+                if (raw != null) reducer.showArchivedFrame(event, raw)
                 val entryId = event.optional("entryId")
                 val message = event.obj("message")
                 if (entryId != null && message != null) nativeEntries[entryId] = buildJsonObject {
                     put("id", entryId); put("message", message); put("messageId", event["messageId"] ?: JsonNull)
                 }
+                else if (entryId != null && raw != null) nativeEntries[entryId] = buildJsonObject { put("id", entryId) }
             }
-            result.objects("requests").forEach { event -> uiRequests[event.string("id")] = event; reducer.reduce(event) }
-            queueMetadata = result.objects("queue").associateBy { it.string("id") }
+            requestRecords.forEach { event -> uiRequests[event.string("id")] = event; reducer.reduce(event) }
+            queueMetadata = queuedRecords.associateBy { it.string("id") }
             if (queuedInputs.isNotEmpty()) queuedInputs.keys.retainAll(queueMetadata.values.mapTo(mutableSetOf()) { it.string("wireText", it.string("text")) })
             reducer.update { current -> current.copy(workspace = result.optional("workspace") ?: current.workspace,
                 providerId = result.optional("providerId") ?: current.providerId, modelId = result.optional("modelId") ?: current.modelId,
                 thinkingLevel = parseThinking(result.optional("thinking"), current.thinkingLevel), modelLoading = false,
-                availableModels = result.objects("availableModels").map { SessionModel(it.string("providerId"), it.string("modelId"), it.string("name", it.string("modelId"))) },
+                availableModels = models.map { SessionModel(it.string("providerId"), it.string("modelId"), it.string("name", it.string("modelId"))) },
                 availableThinkingLevels = (result["availableThinkingLevels"] as? JsonArray).orEmpty().mapNotNull { value ->
                     when (value.jsonPrimitive.content) {
                         "off", "none" -> ThinkingLevel.NONE
@@ -355,7 +404,7 @@ internal class OmpSessionExplorer(
                     current.status == SessionStatus.RUNNING || current.status == SessionStatus.WAITING -> SessionStatus.DONE
                     else -> current.status
                 }, error = result.optional("error") ?: current.error,
-                queuedPrompts = if (result["queue"] is JsonArray) result.objects("queue").map { queued ->
+                queuedPrompts = if (snapshot.onDisk || result["queue"] is JsonArray) queuedRecords.map { queued ->
                     val wire = queued.string("wireText", queued.string("text"))
                     val prompt = queuedInputs[wire]?.let { AttachmentPrompt(it.text, it.attachments) } ?: restoredPrompt(queued)
                     attachmentInputs[wire] = prompt
@@ -365,6 +414,7 @@ internal class OmpSessionExplorer(
                 } else current.queuedPrompts) }
             cursor = result["cursor"] ?: cursor
             entryFeedIds = reducer.nativeEntryFeedIds(nativeEntries.values.toList())
+            check(valid) { "子代理实例已失效" }
             mutable.value = reducer.state
         }
         private fun rememberBridgePrompt(value: JsonObject) {
@@ -550,7 +600,7 @@ internal class OmpSessionExplorer(
         val renderer = OmpEventReducer(ChatSessionUiState(id = "history:${entry.string("id")}", workspace = workspace))
         val message = entry.obj("message")
         val renderEntries = mutableListOf<JsonObject>()
-        var rendered = entry
+        var rendered = JsonObject(entry + ("parentId" to JsonNull))
         if (message?.string("role") == "toolResult") {
             calls[message.string("toolCallId")]?.let { call ->
                 val callId = "call:${call.string("id")}"

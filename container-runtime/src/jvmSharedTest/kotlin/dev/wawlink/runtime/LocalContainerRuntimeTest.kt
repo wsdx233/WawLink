@@ -264,7 +264,18 @@ class LocalContainerRuntimeTest {
             if (command.contains("kill -TERM") || command.contains("kill -KILL")) signals += command
             HostCommands.run(listOf("/bin/sh", "-c", "id() { printf '0\\n'; };\n$command"))
         })
-        val launcher = ProcessBuilder("sleep", "60").start()
+        val held = ProcessBuilder("sleep", "60").start()
+        val launcher = object : Process() {
+            override fun pid() = held.pid()
+            override fun getInputStream() = held.inputStream
+            override fun getOutputStream() = held.outputStream
+            override fun getErrorStream() = held.errorStream
+            override fun waitFor() = held.waitFor()
+            override fun isAlive() = held.isAlive
+            override fun exitValue() = held.exitValue()
+            override fun destroy() = error("Cannot signal PTY process: PID ${pid()} signal=15 errno=1")
+            override fun destroyForcibly(): Process = error("Cannot signal PTY process: PID ${pid()} signal=9 errno=1")
+        }
         val worker = ProcessBuilder("/bin/sh", "-c", "sleep 60 & echo \$!; wait").start()
         val child = worker.inputStream.bufferedReader().readLine().toLong()
         val sibling = ProcessBuilder("sleep", "60").start()
@@ -273,8 +284,8 @@ class LocalContainerRuntimeTest {
         var refuseSnapshot = false
         val target = TrackedProcess(launcher, keeper = false, ownerScope = this, rootIdentity = worker.pid() to identity, privilegedSnapshot = {
             check(!refuseSnapshot) { "Root snapshot refused" }
-            listOfNotNull(stat(worker.pid()), stat(child))
-        })
+            listOfNotNull(stat(launcher.pid()), stat(worker.pid()), stat(child))
+        }, confirmLauncher = true)
         val siblingRecord = TrackedProcess(sibling, keeper = false, ownerScope = this)
         @Suppress("UNCHECKED_CAST")
         val records = LocalContainerRuntime::class.java.getDeclaredField("processes").apply { isAccessible = true }
@@ -295,14 +306,16 @@ class LocalContainerRuntimeTest {
             assertFalse(target.hasLiveProcesses())
             assertTrue(sibling.isAlive)
             assertEquals<List<TrackedProcess>>(listOf(siblingRecord), records.getValue(config.id).toList())
-            assertTrue(signals.any { it.contains("/proc/${worker.pid()}/stat") })
+            val guestSignal = signals.indexOfFirst { it.contains("/proc/${worker.pid()}/stat") }
+            val launcherSignal = signals.indexOfFirst { it.contains("/proc/${launcher.pid()}/stat") }
+            assertTrue(guestSignal >= 0 && launcherSignal > guestSignal, "Reclaim the guest before escalating to the held launcher")
             assertTrue(signals.none { it.contains("/proc/${sibling.pid()}/stat") })
             assertEquals(0L, runtime.containers.value.single().stopGeneration)
         } finally {
             refuseSnapshot = false
             try { runtime.close(); awaitSizeWork(runtime) }
             finally {
-                listOf(launcher, worker, sibling).forEach { if (it.isAlive) it.destroyForcibly() }
+                listOf(held, worker, sibling).forEach { if (it.isAlive) it.destroyForcibly() }
                 HostCommands.run(listOf("/bin/sh", "-c", "kill -KILL $child 2>/dev/null || true"))
             }
         }

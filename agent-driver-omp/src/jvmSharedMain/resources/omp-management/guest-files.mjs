@@ -161,10 +161,22 @@ async function rewriteHistory(args) {
     return true;
   } finally { await input.close(); if (output) await abortWrite(output); }
 }
-async function readJson(path) {
+async function readJson(path, maxBytes) {
   const handle = await readHandle(path);
   if (!handle) return null;
-  try { return JSON.parse(await handle.readFile({ encoding: 'utf8' })); } finally { await handle.close(); }
+  try {
+    const { size } = await handle.stat();
+    if (size > maxBytes) fail('EFBIG', path);
+    const buffer = Buffer.allocUnsafe(size);
+    let offset = 0;
+    while (offset < size) {
+      const { bytesRead } = await handle.read(buffer, offset, size - offset);
+      if (!bytesRead) fail('ESTALE', path);
+      offset += bytesRead;
+    }
+    if ((await handle.stat()).size !== size) fail('ESTALE', path);
+    return JSON.parse(buffer.toString('utf8'));
+  } finally { await handle.close(); }
 }
 async function dispatch(op, args, signal) {
   const path = args.path;
@@ -231,12 +243,12 @@ async function dispatch(op, args, signal) {
       const deadline = Date.now() + Math.min(Math.max(args.timeoutMs, 1), 300000);
       for (;;) {
         if (signal.aborted || closing) fail('ECANCELED');
-        const response = await readJson(join(args.directory, `response-${args.requestId}.json`));
+        const response = await readJson(join(args.directory, `response-${args.requestId}.json`), 2 * 1024 * 1024);
         if (response) {
           if (response.instance !== args.instance) fail('INSTANCE_MISMATCH', args.directory);
           return true;
         }
-        const channel = await readJson(join(args.directory, 'channel.json'));
+        const channel = await readJson(join(args.directory, 'channel.json'), 16 * 1024);
         if (channel && channel.instance === args.instance && !channel.ready) fail('CHANNEL', args.directory);
         if (Date.now() >= deadline) fail('ETIMEDOUT', args.directory);
         await new Promise(resolve => setTimeout(resolve, 50));

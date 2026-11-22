@@ -143,6 +143,7 @@ internal fun FeedNode(item: FeedItem, controller: AgentSessionController, expand
                 if (!item.isStreaming) FeedHistoryActions(item)
             }
         }
+        is ArchivedRecordItem -> ArchivedRecordNode(item)
         is ThinkingNodeItem -> ThinkingNode(item, expanded, onDetail)
         is PlanNodeItem -> PlanNode(item, expanded)
         is StepGroupNodeItem -> GroupNode(item, controller, expanded, onDetail)
@@ -326,15 +327,21 @@ private fun Stat(icon: String, prefix: String, count: Int, suffix: String) {
 @Composable
 private fun ToolNode(node: ToolNodeItem, expanded: MutableMap<String, Boolean>, onDetail: (FeedDetail) -> Unit) {
     val open = expanded[node.id] ?: node.isExpanded
+    val openArchive = LocalOpenArchivedRecord.current
+    val archivedResult = node.archivedResult
     val showDetail = {
-        val text = node.codeText ?: node.fullSheetText.ifEmpty { toolDetailText(node.detailContent) }
-        onDetail(FeedDetail(node.id, plainTitle(node.titleHtml), text, inferCodeLanguage(node.codeLanguage?.takeUnless { it == "diff" }, node.codePath, text, node.codeInterpreter)))
+        if (archivedResult != null && openArchive != null) openArchive(archivedResult)
+        else {
+            val text = node.codeText ?: node.fullSheetText.ifEmpty { toolDetailText(node.detailContent) }
+            onDetail(FeedDetail(node.id, plainTitle(node.titleHtml), text, inferCodeLanguage(node.codeLanguage?.takeUnless { it == "diff" }, node.codePath, text, node.codeInterpreter)))
+        }
     }
     NodeFrame(node.id, node.icon, node.leadStyle, open, node.titleHtml, { expanded[node.id] = !open },
         onIconClick = showDetail,
         status = { NodeStatusLabel(node.state, node.elapsedSec, startedAtMillis = node.startedAtMillis) }, rail = {
             StagedRail(open, 0, "open_in_full", "详情", showDetail)
-            ToolCopyRail(node, open)
+            if (archivedResult != null && openArchive != null) StagedRail(open, 60, "content_copy", "复制原始记录", showDetail)
+            else ToolCopyRail(node, open)
         }) {
         Expand(!open) { ToolPreviewContent(node) }
         Expand(open) { Box(Modifier.heightIn(min = 150.dp)) { ToolDetailContent(node) } }

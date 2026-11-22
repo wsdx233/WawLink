@@ -66,6 +66,10 @@ data class RuntimePaths(
     /** Current Android user's primary shared storage, checked by the Root process rather than the App UID. */
     val primaryExternalStorage: File? = null,
 )
+/** Safe diagnostic metadata sampled at admission, never reconstructed from a recycled PID. */
+data class ProcessAdmissionIdentity(val engine: ContainerEngineType, val launcherPid: Long?, val verifiedGuestPid: Long?)
+data class AdmittedContainerProcess(val process: Process, val identity: ProcessAdmissionIdentity?)
+
 interface TerminalSession : AutoCloseable {
     /** Raw PTY transport; terminal emulators consume bytes without line conversion. */
     val process: Process
@@ -120,6 +124,9 @@ interface ContainerRuntime : AutoCloseable {
     suspend fun openProcess(id: String, arguments: List<String>, cwd: String = "/workspace", environment: Map<String, String> = emptyMap()): Process
     /** Checks running state and launches atomically with respect to stop; never starts a stopped container. */
     suspend fun openRunningProcess(id: String, arguments: List<String>, cwd: String = "/workspace", environment: Map<String, String> = emptyMap()): Process
+    /** Same running-only admission, with the exact launch's identity when the runtime can verify it. */
+    suspend fun openRunningProcessWithIdentity(id: String, arguments: List<String>, cwd: String = "/workspace", environment: Map<String, String> = emptyMap()): AdmittedContainerProcess =
+        AdmittedContainerProcess(openRunningProcess(id, arguments, cwd, environment), null)
     /** Reclaims only this command and its owned descendants; never stops or starts its container. */
     suspend fun closeProcess(id: String, process: Process): Unit = withContext(NonCancellable + Dispatchers.IO) {
         // Lightweight runtimes and fixtures may own only a raw Process. LocalContainerRuntime

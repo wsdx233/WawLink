@@ -73,13 +73,22 @@ internal suspend fun writeOmpFrame(
     scope: CoroutineScope, mutex: Mutex, child: Process, bytes: ByteArray, timeoutMs: Long,
     checkCurrent: () -> Unit,
 ) {
+    writeOmpFrame(scope, mutex, child, timeoutMs, onTimeout = { child.destroyForcibly() }, checkCurrent = checkCurrent) { output ->
+        output.write(bytes)
+        output.write('\n'.code)
+    }
+}
+
+internal suspend fun writeOmpFrame(
+    scope: CoroutineScope, mutex: Mutex, child: Process, timeoutMs: Long,
+    onTimeout: () -> Unit, checkCurrent: () -> Unit, write: (java.io.OutputStream) -> Unit,
+) {
     val writing = scope.async(Dispatchers.IO) {
         mutex.withLock {
             checkCurrent()
             if (!child.isAlive) throw OmpPipeException("OMP 进程已退出")
             try {
-                child.outputStream.write(bytes)
-                child.outputStream.write('\n'.code)
+                write(child.outputStream)
                 child.outputStream.flush()
             } catch (failure: IOException) {
                 throw OmpPipeException("OMP 管道写入失败：${ompIoDiagnostic(failure)}，请重新连接")
@@ -88,9 +97,9 @@ internal suspend fun writeOmpFrame(
     }
     try {
         if (withTimeoutOrNull(timeoutMs) { writing.await(); true } != true) {
-            // Kill before closing stdin: close may wait on the same monitor as the blocked write.
-            child.destroyForcibly()
-            throw OmpPipeException("OMP 管道写入超时（${timeoutMs}ms），进程已终止，请重新连接", writeTimedOut = true)
+            // Request termination before closing stdin: close may wait on the blocked write.
+            onTimeout()
+            throw OmpPipeException("OMP 管道写入超时（${timeoutMs}ms），请重新连接", writeTimedOut = true)
         }
     } finally { writing.cancel() }
 }

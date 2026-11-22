@@ -55,6 +55,7 @@ fun AgentChatScreen(
     navigation: AgentChatNavigation,
     appearance: AgentAppearance = AgentAppearance(),
     onRequestOmpRepair: (() -> Unit)? = null,
+    archivedRecords: ArchivedRecordAccess? = null,
 ) {
     val inheritedColors = if (LocalAgentThemeProvided.current && LocalAgentAppearance.current == appearance) LocalAgentColors.current else null
     AgentTheme(appearance, colors = inheritedColors) {
@@ -67,6 +68,8 @@ fun AgentChatScreen(
         LaunchedEffect(state.id, state.feed) { updateGroupExpansion(state.feed, expanded, previouslyRunning) }
         var settingsMenu by remember { mutableStateOf(false) }
         var detail by remember(state.id) { mutableStateOf<FeedDetail?>(null) }
+        var archivedRecord by remember(controller, state.id, archivedRecords) { mutableStateOf<ArchivedRecordItem?>(null) }
+        val archiveAccess = archivedRecords?.takeIf { it.isCurrent() }
         var historyOpen by rememberSaveable(state.id) { mutableStateOf(false) }
         var historyFocus by rememberSaveable(state.id) { mutableStateOf<String?>(null) }
         var historyEntryFocus by rememberSaveable(state.id) { mutableStateOf<String?>(null) }
@@ -97,6 +100,7 @@ fun AgentChatScreen(
         SideEffect {
             navigation.backHandler = {
                 when {
+                    archivedRecord != null -> { archivedRecord = null; true }
                     messageActions.action != null -> {
                         if (!messageActions.dismiss()) messageScope.launch { messageActions.cancelNavigation() }
                         true
@@ -111,6 +115,9 @@ fun AgentChatScreen(
         DisposableEffect(navigation) { onDispose { navigation.backHandler = null } }
         var composerHeight by remember { mutableStateOf(156.dp) }
         var followTail by rememberSaveable(state.id) { mutableStateOf(true) }
+        val openArchivedRecord: ((ArchivedRecordItem) -> Unit)? = archiveAccess?.let { access ->
+            { item -> if (access.isCurrent()) { followTail = false; archivedRecord = item } }
+        }
         val density = LocalDensity.current
         val nodeBounds = remember(state.id) { mutableStateMapOf<String, FeedNodeBounds>() }
         var showCompacted by rememberSaveable(state.id, state.compactedThroughId, appearance.collapseCompacted) { mutableStateOf(!appearance.collapseCompacted) }
@@ -272,6 +279,7 @@ fun AgentChatScreen(
         CompositionLocalProvider(LocalFeedClock provides clock, LocalFeedBounds provides nodeBounds,
             LocalFeedInteraction provides { followTail = false }, LocalFeedItemNavigation provides { id -> anchorFeedItem(id) },
             LocalFeedHistoryRunning provides state.isRunning,
+            LocalOpenArchivedRecord provides openArchivedRecord,
             LocalFeedHistoryRequest provides { id, action ->
                 if (action == FeedHistoryAction.LOCATE) { historyEntryFocus = null; historyFocus = id; historyOpen = true }
                 else messageScope.launch { messageActions.open(id, action) }
@@ -374,14 +382,20 @@ fun AgentChatScreen(
                 CodeDetailScreen(request.title, tool?.codeText ?: request.text, request.language, { detail = null })
             }
         }
-        if (historyOpen) historyStates.SaveableStateProvider("history:${state.id}") {
-            SessionHistorySheet(explorer, controller, onDismiss = { historyOpen = false },
-                onLocate = { id -> historyOpen = false; navigation.locate(id) },
-                onRestorePrompt = { prompt, replace -> draft.restore(prompt, replace) }, hasDraft = draft.hasContent,
-                onFork = onFork, onOpenFork = { id -> historyOpen = false; onOpenFork(id) },
-                focusChatItemId = historyFocus, focusEntryId = historyEntryFocus)
+        CompositionLocalProvider(LocalOpenArchivedRecord provides openArchivedRecord) {
+            if (historyOpen) historyStates.SaveableStateProvider("history:${state.id}") {
+                SessionHistorySheet(explorer, controller, onDismiss = { historyOpen = false },
+                    onLocate = { id -> historyOpen = false; navigation.locate(id) },
+                    onRestorePrompt = { prompt, replace -> draft.restore(prompt, replace) }, hasDraft = draft.hasContent,
+                    onFork = onFork, onOpenFork = { id -> historyOpen = false; onOpenFork(id) },
+                    focusChatItemId = historyFocus, focusEntryId = historyEntryFocus)
+            }
+            MessageHistoryActionSheet(messageActions, draft.hasContent, state.isRunning) { prompt, replace -> draft.restore(prompt, replace) }
         }
-        MessageHistoryActionSheet(messageActions, draft.hasContent, state.isRunning) { prompt, replace -> draft.restore(prompt, replace) }
+        LaunchedEffect(archiveAccess) { if (archiveAccess == null) archivedRecord = null }
+        if (archiveAccess != null) archivedRecord?.let { record ->
+            key(archiveAccess, record) { ArchivedRecordScreen(record, archiveAccess) { archivedRecord = null } }
+        }
     }
 }
 

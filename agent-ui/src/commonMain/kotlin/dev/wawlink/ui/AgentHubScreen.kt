@@ -41,6 +41,7 @@ fun AgentHubScreen(
     onOpenFile: (String, String) -> Unit,
     onExport: suspend (SessionExport) -> Boolean,
     registerBack: ((() -> Boolean)?) -> Unit,
+    archivedRecords: ArchivedRecordAccess? = null,
 ) {
     val hub by explorer.hub.collectAsState()
     val main by mainController.state.collectAsState()
@@ -113,6 +114,7 @@ fun AgentHubScreen(
                             onDefinition = onOpenDefinition, onControl = { a, op -> if (hub.connected) confirmation = a to op else failure = "运行时未连接，不能控制这个实例" },
                             onExport = { exportAgent = it }, onPickFiles = onPickFiles,
                             onPickContainerFiles = onPickContainerFiles, onOpenFile = onOpenFile,
+                            archivedRecords = archivedRecords,
                             onDispatch = { agent ->
                                 val target = agent.dispatchEntryId
                                 if (target == null) failure = "记录没有可定位的派发节点"

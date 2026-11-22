@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@link #updateSize(int, int, int, int)} terminal emulation begins and I/O threads are attached.
  * All terminal emulation and callback methods will be performed on the main thread.
  * <p>
- * The child process may be exited forcefully by using the {@link #finishIfRunning()} method.
+ * Use {@link #finishIfRunning()} to ask the owning runtime to reclaim the process.
  * <p>
  * NOTE: The terminal session may outlive the EmulatorView, so be careful with callbacks!
  */
@@ -31,6 +31,7 @@ public final class TerminalSession extends TerminalOutput {
     private static final int MSG_NEW_INPUT = 1;
     private static final int MSG_PROCESS_EXITED = 4;
     private static final int MSG_OUTPUT_DRAINED = 5;
+    private static final int MSG_WORKER_FAILED = 6;
     private static final long OUTPUT_UPDATE_DELAY_MS = 16L;
 
     public final String mHandle = UUID.randomUUID().toString();
@@ -61,6 +62,7 @@ public final class TerminalSession extends TerminalOutput {
 
     private final Process mProcess;
     private final WindowSize mWindowSize;
+    private final Runnable mRequestClose;
 
     public interface WindowSize {
         void resize(int columns, int rows, int cellWidthPixels, int cellHeightPixels);
@@ -80,12 +82,13 @@ public final class TerminalSession extends TerminalOutput {
 
     private static final String LOG_TAG = "TerminalSession";
 
-    public TerminalSession(Process process, int pid, WindowSize windowSize, Integer transcriptRows, TerminalSessionClient client) {
+    public TerminalSession(Process process, int pid, WindowSize windowSize, Integer transcriptRows, TerminalSessionClient client, Runnable requestClose) {
         this.mProcess = process;
         this.mShellPid = pid;
         this.mWindowSize = windowSize;
         this.mTranscriptRows = transcriptRows;
         this.mClient = client;
+        this.mRequestClose = requestClose;
     }
 
     /**
@@ -204,22 +207,11 @@ public final class TerminalSession extends TerminalOutput {
         mTerminalToProcessIOQueue.close();
         mProcessToTerminalIOQueue.close();
         try {
-            mProcess.destroyForcibly();
-        } catch (Throwable cleanup) {
-            if (cleanup != failure) failure.addSuppressed(cleanup);
-        }
-        try {
-            if (mProcess instanceof AutoCloseable) {
-                ((AutoCloseable) mProcess).close();
-            } else {
-                try { mProcess.getInputStream().close(); }
-                finally { mProcess.getOutputStream().close(); }
-            }
+            mRequestClose.run();
         } catch (Throwable cleanup) {
             if (cleanup != failure) failure.addSuppressed(cleanup);
         } finally {
-            // Also finish the UI if the process waiter itself failed.
-            mMainThreadHandler.sendMessage(mMainThreadHandler.obtainMessage(MSG_PROCESS_EXITED, -1));
+            mMainThreadHandler.sendEmptyMessage(MSG_WORKER_FAILED);
         }
     }
 
@@ -286,7 +278,7 @@ public final class TerminalSession extends TerminalOutput {
     public void finishIfRunning() {
         if (isRunning()) {
             mClosing = true;
-            mProcess.destroy();
+            mRequestClose.run();
         }
     }
 
@@ -389,20 +381,18 @@ public final class TerminalSession extends TerminalOutput {
             }
             if (msg.what == MSG_OUTPUT_DRAINED) outputDrained = true;
             else if (msg.what == MSG_PROCESS_EXITED) exitCode = (Integer) msg.obj;
-            else return;
+            else if (msg.what != MSG_WORKER_FAILED) return;
             if (!isRunning()) return;
             Throwable failure = mThreadFailure;
             if (failure == null && (!outputDrained || exitCode == null)) return;
-            if (failure != null) Logger.logStackTraceWithMessage(mClient, LOG_TAG, "Terminal worker failed", failure);
+            if (failure != null) Logger.logError(mClient, LOG_TAG, "Terminal worker failed: PID " + mShellPid + " (" + failure.getClass().getSimpleName() + ")");
 
             while (processPendingOutput()) { }
             int status = failure == null ? exitCode : -1;
             cleanupResources(status);
 
-            String exitDescription = "\r\n[终端进程已退出：" + status + "]";
-            if (failure != null) {
-                exitDescription += "\r\n[终端错误：" + failure + "]";
-            }
+            String exitDescription = failure == null ? "\r\n[终端进程已退出：" + status + "]"
+                : "\r\n[终端 I/O 失败：" + failure.getClass().getSimpleName() + "]";
 
             byte[] bytesToWrite = exitDescription.getBytes(StandardCharsets.UTF_8);
             mEmulator.append(bytesToWrite, bytesToWrite.length);

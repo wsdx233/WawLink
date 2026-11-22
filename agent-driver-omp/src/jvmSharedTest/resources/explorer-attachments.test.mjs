@@ -1,14 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createContext, SourceTextModule, SyntheticModule } from 'node:vm';
 
 // node --experimental-vm-modules --test explorer-attachments.test.mjs
 // Production history/runtime consumers execute; only the installed native OMP
 // boundary is replaced with deterministic session/registry contracts.
 async function modules(registry = { list: () => [], get: () => undefined }) {
-  const context = createContext({ structuredClone, Promise });
+  const context = createContext({ Buffer, structuredClone, Promise });
   const cache = new Map();
   const native = {
     '@oh-my-pi/pi-coding-agent/tools/ask': { AskTool: class {}, recoverAskQuestions: () => undefined },
@@ -97,6 +99,45 @@ test('history index, selected detail and navigation restore attachments without 
   assert.equal(delta.reset, false);
   assert.equal(delta.nodes.length, 1);
   assert.throws(() => history.historyDetail(manager, { kind: 'preview', entryId: 'text', version: originalVersion }), /Stale/);
+});
+
+test('pinned history artifacts keep complete exceptional entries and isolate compaction metadata', async () => {
+  const { history } = await modules();
+  const directory = await mkdtemp(join(tmpdir(), 'wawlink-history-'));
+  try {
+    const body = `${'é'.repeat(16382)}😀\n${'\\"\x00'.repeat(200000)}\ud800`;
+    const root = entry('root', wire('  original  '));
+    const assistant = { id: 'answer', parentId: 'root', type: 'message', message: { role: 'assistant',
+      timestamp: 2, content: [{ type: 'text', text: body }], usage: { input: 4, output: 5 } } };
+    const compact = { id: 'compact', parentId: 'answer', type: 'compaction', firstKeptEntryId: 'answer', summary: 'Summary' };
+    const manager = { getSessionId: () => 'native', getSessionFile: () => '/session/main.jsonl',
+      getEntries: () => [root, assistant, compact], getLeafId: () => 'compact',
+      getBranch: leaf => { assert.equal(leaf, 'compact'); return [root, assistant, compact]; } };
+    const channel = { directory, instance: 'attempt', isCurrent: () => true };
+    const request = { id: 'a'.repeat(36), instance: 'attempt', sessionId: 'native', leafId: 'compact', op: 'explorer_history_replay' };
+    const response = await history.historyArtifact(manager, request, channel);
+    assert.deepEqual(Object.keys(response), ['sessionId', 'leafId', 'instance', 'entryCount', 'artifact']);
+    const replay = (await readFile(join(directory, response.artifact), 'utf8')).trimEnd().split('\n').map(JSON.parse);
+    assert.deepEqual(replay[0], { sessionId: 'native', leafId: 'compact', instance: 'attempt', entryCount: 3 });
+    assert.deepEqual([replay[2], replay[4], replay[6]], [root, assistant, compact]);
+    assert.equal(replay[3].projection.usage.output, 5);
+    assert.equal((await stat(join(directory, response.artifact))).mode & 0o777, 0o600);
+    const metadata = await history.historyArtifact(manager, { ...request, id: 'b'.repeat(36), op: 'explorer_history_compaction' }, channel);
+    const compacted = (await readFile(join(directory, metadata.artifact), 'utf8')).trimEnd().split('\n').map(JSON.parse);
+    assert.equal(compacted.length, 4);
+    assert.equal(compacted[3].firstKeptEntryId, 'answer');
+    assert.ok(compacted.every(item => !('message' in item) && !('projection' in item) && !('summary' in item)));
+    const node = history.historySnapshot(manager).nodes.find(item => item.id === 'answer');
+    const detail = await history.historyDetailResponse(manager, { ...request, id: 'c'.repeat(36), op: 'explorer_history_detail',
+      entryId: node.id, version: node.version, kind: 'raw' }, channel);
+    assert.equal(detail.rawRecord, undefined);
+    const raw = (await readFile(join(directory, detail.artifact), 'utf8')).trimEnd().split('\n').map(JSON.parse);
+    assert.equal(raw[1].id, node.id);
+    assert.deepEqual(raw[2], assistant);
+    await assert.rejects(history.historyArtifact(manager, { ...request, id: 'd'.repeat(36), leafId: null }, channel), /Stale/);
+    await assert.rejects(history.historyArtifact(manager, { ...request, id: 'e'.repeat(36) }, { ...channel, isCurrent: () => false }), /stale/);
+    assert.equal((await readdir(directory)).length, 3);
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
 test('strict history parser preserves malformed, fenced and nontrailing examples and stable metadata', async () => {

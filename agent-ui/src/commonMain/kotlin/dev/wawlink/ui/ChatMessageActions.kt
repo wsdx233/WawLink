@@ -31,7 +31,9 @@ internal fun messageCopyText(item: FeedItem): String = when (item) {
             }
         }
     }
-    else -> ""
+    // Archived records never enter message-wide clipboard operations.
+    is ArchivedRecordItem, is ThinkingNodeItem, is PlanNodeItem, is StepGroupNodeItem,
+    is ToolNodeItem, is ApprovalCardItem -> ""
 }
 
 /** Native identity must be resolved after the first lightweight index, and retried after a miss. */

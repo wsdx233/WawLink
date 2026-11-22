@@ -1,5 +1,5 @@
 import { AskTool, recoverAskQuestions } from '@oh-my-pi/pi-coding-agent/tools/ask';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, open, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -231,12 +231,21 @@ export function historySearch(manager, request = {}) {
     nextCursor: offset + SEARCH_PAGE_SIZE < snapshot.matches.length ? `${snapshot.id}:${offset + SEARCH_PAGE_SIZE}` : null };
 }
 
-export function historyDetail(manager, request) {
+function detailRecord(manager, request) {
   if (!['preview', 'raw', 'copy', 'ask', 'identity'].includes(request.kind)) throw Error('Unknown native history detail kind');
   const state = refresh(manager), record = state.records.get(request.entryId);
   if (!record || (request.kind !== 'identity' || request.version != null) &&
     (typeof request.version !== 'string' || record.node.version !== request.version))
     throw Error('Stale native history entry; refresh the index and retry');
+  return { state, record };
+}
+
+export function historyDetail(manager, request) {
+  const { state, record } = detailRecord(manager, request);
+  return selectedHistoryDetail(state, record, request);
+}
+
+function selectedHistoryDetail(state, record, request) {
   const result = { sessionId: state.sessionId, entryId: record.entry.id, version: record.node.version };
   if (request.kind === 'raw') return { ...result, rawRecord: JSON.stringify(record.entry) };
   if (request.kind === 'identity') return { ...result, entry: record.entry };
@@ -246,6 +255,32 @@ export function historyDetail(manager, request) {
   const prompt = record.userRequest ? presentedUserPrompt(record.entry) : null;
   return { ...result, entry: record.entry, calls,
     ...(prompt ? { userText: prompt.text, attachments: prompt.attachments } : {}) };
+}
+
+export async function historyDetailResponse(manager, request, channel) {
+  const { state, record } = detailRecord(manager, request);
+  if (fitsJson(record.entry, 128 * 1024)) {
+    const result = selectedHistoryDetail(state, record, request);
+    if (fitsJson(result, 256 * 1024)) return result;
+  }
+  if (request.kind === 'identity') return { sessionId: state.sessionId, entryId: record.entry.id, version: record.node.version,
+    entry: replayMetadata(record.entry, false) };
+  const position = historyPosition(manager);
+  const entry = { ...record.entry };
+  const version = record.node.version;
+  const identityChannel = { ...channel, isCurrent: () => channel.isCurrent() && historyPosition(manager).leafId === position.leafId };
+  let ask = {};
+  if (['ask', 'preview'].includes(request.kind)) {
+    const { message } = entry;
+    if (message?.role === 'toolResult' && message.toolName === 'ask') {
+      const calls = (record.assistant?.calls ?? []).filter(call => call.id === message.toolCallId);
+      const projected = replayMetadata(entry, true).projection;
+      if (projected && fitsJson(calls, 64 * 1024)) ask = { entry: { message: projected }, calls };
+    }
+  }
+  const descriptor = await writeHistoryArtifact(request, identityChannel, position, [entry],
+    value => ({ ...replayMetadata(value, false), title: record.node.title }), true);
+  return { ...descriptor, entryId: entry.id, version, ...ask };
 }
 
 // RPC omits undefined object properties (native custom messages keep optional
@@ -296,12 +331,202 @@ export function historyFind(manager, request) {
   return { sessionId: state.sessionId, entryId: candidates[0] };
 }
 
-export function historyBranch(manager) {
-  return { sessionId: manager.getSessionId(), leafId: manager.getLeafId(), entries: manager.getBranch() };
+// Count a conservative UTF-8 upper bound without encoding or copying giant values. The
+// bounded walk also accounts for JSON escaping and stops as soon as it exceeds the limit.
+function fitsJson(value, remaining) {
+  function stringFits(text) {
+    if (text.length + 2 > remaining) return false;
+    remaining -= 2;
+    for (let index = 0; index < text.length; index++) {
+      const code = text.charCodeAt(index);
+      remaining -= code < 32 || code >= 0xd800 && code <= 0xdfff ? 6 : code === 34 || code === 92 ? 2 : code < 128 ? 1 : code < 2048 ? 2 : 3;
+      if (remaining < 0) return false;
+    }
+    return true;
+  }
+  function visit(item, depth) {
+    if (depth > 100 || --remaining < 0) return false;
+    if (typeof item === 'string') return stringFits(item);
+    if (item === null || typeof item !== 'object') return (remaining -= 32) >= 0;
+    if (Array.isArray(item)) return item.length <= remaining && item.every(child => visit(child, depth + 1));
+    for (const key in item) if (Object.hasOwn(item, key) && (!stringFits(key) || !visit(item[key], depth + 1))) return false;
+    return true;
+  }
+  return visit(value, 0);
+}
+
+// For a single entry too large to encode at once, preserve the same JSON values on disk
+// without a whole-record string/Buffer. Escape each string in independently sized pieces.
+function* quotedParts(text) {
+  yield '"';
+  for (let offset = 0; offset < text.length;) {
+    let end = Math.min(text.length, offset + 16384);
+    const last = text.charCodeAt(end - 1);
+    if (end < text.length && last >= 0xd800 && last <= 0xdbff) --end;
+    yield JSON.stringify(text.slice(offset, end)).slice(1, -1);
+    offset = end;
+  }
+  yield '"';
+}
+
+function* jsonParts(value, key = '') {
+  if (value && typeof value.toJSON === 'function') value = value.toJSON(key);
+  if (typeof value === 'string') yield* quotedParts(value);
+  else if (!value || typeof value !== 'object') yield JSON.stringify(value) ?? 'null';
+  else if (Array.isArray(value)) {
+    yield '[';
+    for (let index = 0; index < value.length; index++) {
+      if (index) yield ',';
+      yield* jsonParts(value[index], String(index));
+    }
+    yield ']';
+  } else {
+    yield '{';
+    let first = true;
+    for (const property in value) if (Object.hasOwn(value, property)) {
+      const item = value[property];
+      if (item === undefined || typeof item === 'function' || typeof item === 'symbol') continue;
+      if (!first) yield ',';
+      first = false;
+      yield* quotedParts(property);
+      yield ':';
+      yield* jsonParts(item, property);
+    }
+    yield '}';
+  }
+}
+
+async function writeEntry(handle, entry, isCurrent) {
+  if (fitsJson(entry, 256 * 1024)) {
+    await handle.writeFile(`${JSON.stringify(entry)}\n`);
+    return;
+  }
+  let pending = '';
+  for (const part of jsonParts(entry)) {
+    pending += part;
+    if (pending.length >= 64 * 1024) {
+      if (!isCurrent()) throw Error('Native history artifact instance is stale');
+      await handle.writeFile(pending);
+      pending = '';
+    }
+  }
+  await handle.writeFile(`${pending}\n`);
+}
+
+function replayMetadata(entry, includeProjection) {
+  const message = entry.message;
+  const metadata = { id: entry.id, parentId: entry.parentId ?? null, type: entry.type, messageId: entry.messageId,
+    role: message?.role, timestamp: message?.timestamp, responseId: message?.responseId,
+    toolCallId: message?.toolCallId, firstKeptEntryId: entry.firstKeptEntryId };
+  if (includeProjection && message) {
+    // An exceptional record still has a useful previewable payload on disk. Keep ordinary
+    // Ask/Todo metadata and usage live if it fits independently of that record's body.
+    const { role, timestamp, responseId, toolCallId, toolName, usage, model, provider, isError } = message;
+    const projected = { role, timestamp, responseId, toolCallId, toolName, usage, model, provider, isError };
+    if (role === 'assistant' && Array.isArray(message.content)) {
+      const calls = [];
+      // Keep small Ask arguments; ordinary tools only need identity here. Full
+      // arguments, text, images and tool output remain in the original on disk.
+      let budget = 48 * 1024;
+      for (const block of message.content) {
+        if (block?.type !== 'toolCall' || typeof block.name !== 'string' || typeof block.id !== 'string') continue;
+        const identity = { type: 'toolCall', id: block.id, name: block.name };
+        const ask = block.name.toLowerCase() === 'ask' && fitsJson(block.arguments, Math.min(budget, 32 * 1024));
+        const projectedCall = ask ? { ...identity, arguments: block.arguments } : identity;
+        if (!fitsJson(projectedCall, budget)) continue;
+        budget -= Buffer.byteLength(JSON.stringify(projectedCall)) + 1;
+        calls.push(projectedCall);
+        if (budget <= 0) break;
+      }
+      if (fitsJson(calls, 48 * 1024)) projected.content = calls;
+    } else if (role === 'toolResult' && typeof toolName === 'string' &&
+      ['ask', 'todo', 'todo_write', 'todowrite'].includes(toolName.toLowerCase()) && fitsJson(message.details, 48 * 1024)) {
+      projected.details = message.details;
+    }
+    if (fitsJson(projected, 64 * 1024)) metadata.projection = projected;
+  }
+  return metadata;
+}
+
+/** Large child baselines and accumulated events use the same private transfer. */
+export async function childSnapshotResponse(snapshot, request, { directory, instance, isCurrent }) {
+  if (fitsJson(snapshot, 512 * 1024)) return snapshot;
+  if (!directory || !instance || request.instance !== instance || !/^[a-f0-9-]{36}$/.test(request.id ?? ''))
+    throw Error('Invalid child snapshot request');
+  const { entries, messageIds, ...rest } = snapshot;
+  const identity = { instance, instanceKey: request.instanceKey, sessionId: snapshot.sessionId, cursor: snapshot.cursor };
+  const body = { ...rest, ...identity };
+  if (entries) {
+    const byId = new Map(entries.map(entry => [entry.id, entry]));
+    const branch = [], seen = new Set();
+    for (let id = snapshot.leafId; id != null;) {
+      const entry = byId.get(id);
+      if (!entry || seen.has(id)) throw Error('Child snapshot ancestry is invalid');
+      seen.add(id);
+      branch.push(messageIds?.[id] === undefined ? entry : { ...entry, messageId: messageIds[id] });
+      id = entry.parentId;
+    }
+    body.entries = branch.reverse();
+  }
+  const artifact = `child-${request.id}.json`;
+  const path = join(directory, artifact);
+  const handle = await open(path, 'wx', 0o600);
+  try {
+    try { await writeEntry(handle, body, isCurrent); }
+    finally { await handle.close(); }
+    if (!isCurrent()) throw Error('Child snapshot instance is stale');
+    return { ...identity, artifact };
+  } catch (error) {
+    await unlink(path).catch(cleanup => { if (cleanup.code !== 'ENOENT') throw cleanup; });
+    throw error;
+  }
+}
+
+
+/** Only the small descriptor is returned in a management response. The receiver consumes
+ * the private artifact incrementally and can archive an individual oversized payload. */
+export async function historyArtifact(manager, request, channel) {
+  const position = historyPosition(manager);
+  const { sessionId, leafId } = position;
+  if (request.sessionId != null && request.sessionId !== sessionId ||
+    Object.hasOwn(request, 'leafId') && request.leafId !== leafId)
+    throw Error('Stale native history position');
+  const replay = request.op === 'explorer_history_replay';
+  const nativeBranch = leafId === null ? [] : manager.getBranch(leafId);
+  // Native persistence can replace payloads and reparent entries while writes yield. Freeze
+  // the entry envelopes now; the referenced native bodies are not cloned or aggregated.
+  const branch = replay ? nativeBranch.map(entry => ({ ...entry })) : nativeBranch.map(entry => replayMetadata(entry, false));
+  const snapshotChannel = { ...channel, isCurrent: () => channel.isCurrent() && manager.getSessionId() === sessionId &&
+    (!replay || (manager.getLeafId() ?? null) === leafId) };
+  return writeHistoryArtifact(request, snapshotChannel, position, branch, replay ? entry => replayMetadata(entry, true) : entry => entry, replay);
+}
+
+async function writeHistoryArtifact(request, { directory, instance, isCurrent }, position, entries, metadata, includeEntry) {
+  if (!directory || !instance || request.instance !== instance || !/^[a-f0-9-]{36}$/.test(request.id ?? ''))
+    throw Error('Invalid history artifact request');
+  const header = { ...position, instance, entryCount: entries.length };
+  const artifact = `history-${request.id}.jsonl`;
+  const path = join(directory, artifact);
+  const handle = await open(path, 'wx', 0o600);
+  try {
+    try {
+      await handle.writeFile(`${JSON.stringify(header)}\n`);
+      for (const entry of entries) {
+        if (!isCurrent()) throw Error('Native history artifact instance is stale');
+        await handle.writeFile(`${JSON.stringify(metadata(entry))}\n`);
+        if (includeEntry) await writeEntry(handle, entry, isCurrent);
+      }
+    } finally { await handle.close(); }
+    if (!isCurrent()) throw Error('Native history position changed while creating the artifact');
+    return { ...header, artifact };
+  } catch (error) {
+    await unlink(path).catch(cleanup => { if (cleanup.code !== 'ENOENT') throw cleanup; });
+    throw error;
+  }
 }
 
 export function historyPosition(manager) {
-  return { sessionId: manager.getSessionId(), leafId: manager.getLeafId() };
+  return { sessionId: manager.getSessionId(), leafId: manager.getLeafId() ?? null };
 }
 
 export function requireIdle(session, action) {
@@ -311,8 +536,7 @@ export function requireIdle(session, action) {
 
 export function restoredNavigation(result) {
   return { cancelled: result.cancelled === true, aborted: result.aborted === true,
-    ...(result.editorText !== undefined ? { prompt: { wireText: result.editorText, ...parseAttachmentPrompt(result.editorText), images: result.editorImages ?? [] } } : {}),
-    ...(result.summaryEntry ? { summaryEntry: result.summaryEntry } : {}) };
+    ...(result.editorText !== undefined ? { prompt: { wireText: result.editorText, ...parseAttachmentPrompt(result.editorText), images: result.editorImages ?? [] } } : {}) };
 }
 
 export function askSubmission(questions, answers) {
@@ -375,8 +599,7 @@ export async function reanswer(session, request) {
   if (result.isError || result.details?.chatRedirect) throw Error('Native Ask did not produce a historical answer');
   const navigation = await session.navigateTree(request.entryId, { allowAskReopen: true, summarize: false, reanswerAskResult: result });
   await session.sessionManager.flush();
-  if (navigation.askReanswerCommitted) session.resumeAfterAskReanswer();
-  return { ...restoredNavigation(navigation), ...historyPosition(session.sessionManager), resumed: navigation.askReanswerCommitted === true };
+  return { ...restoredNavigation(navigation), ...historyPosition(session.sessionManager), committed: navigation.askReanswerCommitted === true };
 }
 
 // SessionManager owns the copy and artifact persistence. The native fork boundary

@@ -58,6 +58,25 @@ class OmpNativeHistoryTest {
         assertEquals(aliases.first(), reducer.nativeEntryFeedIds(listOf(record))["multi"])
     }
 
+    @Test fun incrementalReplayKeepsArchivedIdentityQueueUsageAndCompaction() {
+        val queued = QueuedPrompt("queued", "same as old", emptyList(), PromptQueue.FOLLOW_UP)
+        val reducer = OmpEventReducer(ChatSessionUiState("main", queuedPrompts = listOf(queued)))
+        val archived = ArchivedRecordItem("native:large", "原始记录", 15, 10_000_000, ArchivedRecordSource.PAYLOAD)
+        reducer.beginNativeBranch()
+        reducer.appendNativeBranchEntry(entry("""{"id":"root","parentId":null,"type":"message","message":{"role":"user","content":"same as old","timestamp":1}}"""))
+        reducer.appendArchivedNativeEntry(entry("""{"id":"large","parentId":"root","type":"message","role":"assistant","timestamp":2,"projection":{"role":"assistant","timestamp":2,"usage":{"input":4,"output":5}}}"""), archived)
+        reducer.appendNativeBranchEntry(entry("""{"id":"compacted","parentId":"large","type":"compaction","firstKeptEntryId":"large","summary":"Summary"}"""))
+        reducer.finishNativeBranch("compacted")
+        val user = items(reducer.state.feed).filterIsInstance<UserMessageItem>().single()
+        assertEquals("native:root", user.id)
+        assertEquals(listOf(queued), reducer.state.queuedPrompts)
+        assertEquals(5L, reducer.state.usage.outputTokens)
+        assertEquals(archived, items(reducer.state.feed).filterIsInstance<ArchivedRecordItem>().single())
+        assertEquals(archived.id, reducer.nativeFeedItemForEntry("large"))
+        assertEquals("large", reducer.nativeEntryIdForFeedItem(archived.id))
+        assertEquals(user.id, reducer.state.compactedThroughId)
+    }
+
     @Test fun acceptedMessageSurvivesExecutionError() {
         val reducer = OmpEventReducer(ChatSessionUiState("child"))
         reducer.addUserMessage(UserMessageItem("admitted", "accepted input", accepted = true))

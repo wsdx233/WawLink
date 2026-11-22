@@ -247,17 +247,20 @@ class OmpSessionExplorerHistoryTest {
     @Test fun legacyAttachmentOnlyHistoryRestoresPreviewCopyAndNavigationWithoutCache() = runBlocking {
         val file = AttachmentFile("original", "图像.svg", "/workspace/图像.svg", "image/svg+xml", source = AttachmentSource.CONTAINER)
         val wire = attachmentWireMessage("", listOf(file))
+        var synchronized: JsonObject? = null
         val owner = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         try {
-            val explorer = explorer(owner) { op, _ ->
+            val explorer = explorer(owner, synchronize = { synchronized = it }) { op, _ ->
                 when (op) {
                     "explorer_history" -> page("r1", "attachment", listOf(node("attachment")))
                     "explorer_history_detail" -> buildJsonObject {
                         put("sessionId", "native-main"); put("entryId", "attachment"); put("version", "v1")
                         put("entry", entry("attachment", "user", JsonPrimitive(wire)))
                     }
-                    "explorer_navigate" -> buildJsonObject { put("prompt", buildJsonObject { put("text", wire) }) }
-                    "explorer_history_branch" -> buildJsonObject {}
+                    "explorer_navigate" -> buildJsonObject {
+                        put("sessionId", "native-main"); put("instance", "attempt"); put("leafId", JsonNull)
+                        put("prompt", buildJsonObject { put("text", wire) })
+                    }
                     else -> error("Unexpected native operation: $op")
                 }
             }
@@ -275,6 +278,9 @@ class OmpSessionExplorerHistoryTest {
             val restored = explorer.navigate("attachment", HistorySummary())!!
             assertEquals("", restored.text)
             assertEquals(user.attachments, restored.attachments)
+            assertEquals("native-main", synchronized?.get("sessionId")?.jsonPrimitive?.content)
+            assertEquals("attempt", synchronized?.get("instance")?.jsonPrimitive?.content)
+            assertEquals(JsonNull, synchronized?.get("leafId"))
         } finally { owner.cancel() }
     }
 
@@ -292,10 +298,12 @@ class OmpSessionExplorerHistoryTest {
                         put("entry", entry("user", "user", JsonPrimitive(wire))); put("userText", example)
                         put("attachments", buildJsonArray { add(attachmentJson(file)) })
                     }
-                    "explorer_navigate" -> buildJsonObject { put("prompt", buildJsonObject {
-                        put("text", example); put("wireText", wire); put("attachments", buildJsonArray { add(attachmentJson(file)) })
-                    }) }
-                    "explorer_history_branch" -> buildJsonObject {}
+                    "explorer_navigate" -> buildJsonObject {
+                        put("sessionId", "native-main"); put("instance", "attempt"); put("leafId", JsonNull)
+                        put("prompt", buildJsonObject {
+                            put("text", example); put("wireText", wire); put("attachments", buildJsonArray { add(attachmentJson(file)) })
+                        })
+                    }
                     else -> error("Unexpected native operation: $op")
                 }
             }
@@ -437,8 +445,8 @@ class OmpSessionExplorerHistoryTest {
         }) })
     }
 
-    private fun explorer(owner: CoroutineScope, request: suspend (String, JsonObject) -> JsonObject) =
-        OmpSessionExplorer("app", "container", "/workspace", owner, request = request, synchronize = {},
+    private fun explorer(owner: CoroutineScope, synchronize: suspend (JsonObject) -> Unit = {}, request: suspend (String, JsonObject) -> JsonObject) =
+        OmpSessionExplorer("app", "container", "/workspace", owner, request = request, synchronize = synchronize,
             identities = { emptyMap() }, originalTexts = { emptyMap() }, messageForChatItem = { null },
             prepareAttachments = { text, attachments, _ -> Triple(attachmentWireMessage(text, attachments), attachments, JsonArray(emptyList())) },
             files = { _, _ -> flowOf(emptyList()) })
