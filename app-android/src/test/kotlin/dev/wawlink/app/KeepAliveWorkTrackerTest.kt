@@ -34,16 +34,20 @@ class KeepAliveWorkTrackerTest {
         state = ChatSessionUiState(id = id, status = status, elapsedSec = elapsedSec, error = error, feed = feed),
     )
 
-    @Test fun durationFormattingHandlesSecondsMinutesAndHours() {
-        assertEquals("00:00", formatFloatingDuration(-5))
-        assertEquals("00:00", formatFloatingDuration(0))
-        assertEquals("00:07", formatFloatingDuration(7))
-        assertEquals("00:59", formatFloatingDuration(59))
-        assertEquals("01:00", formatFloatingDuration(60))
-        assertEquals("12:34", formatFloatingDuration(12 * 60 + 34))
-        assertEquals("59:59", formatFloatingDuration(3599))
-        assertEquals("1:00:00", formatFloatingDuration(3600))
-        assertEquals("2:05:09", formatFloatingDuration(2 * 3600 + 5 * 60 + 9))
+    @Test fun durationFormattingHandlesSecondsMinutesHoursAndDays() {
+        assertEquals("0s", formatFloatingDuration(-5))
+        assertEquals("0s", formatFloatingDuration(0))
+        assertEquals("7s", formatFloatingDuration(7))
+        assertEquals("30s", formatFloatingDuration(30))
+        assertEquals("59s", formatFloatingDuration(59))
+        assertEquals("1m", formatFloatingDuration(60))
+        assertEquals("5m", formatFloatingDuration(5 * 60 + 29))
+        assertEquals("59m", formatFloatingDuration(3599))
+        assertEquals("1h", formatFloatingDuration(3600))
+        assertEquals("3h", formatFloatingDuration(3 * 3600 + 45 * 60))
+        assertEquals("23h", formatFloatingDuration(24 * 3600 - 1))
+        assertEquals("1d", formatFloatingDuration(24 * 3600))
+        assertEquals("2d", formatFloatingDuration(48 * 3600 + 123))
     }
 
     @Test fun standbyAndContainerRunningTrackIndependentContinuousDurations() {
@@ -137,7 +141,27 @@ class KeepAliveWorkTrackerTest {
 
         val initial = tracker.snapshot(emptyList(), emptyList(), listOf(staleDone, staleError), busy = 0, nowMs = 5_000L)
         assertEquals(KeepAliveWorkKind.STANDBY, initial.kind)
-        assertNull(initial.targetSessionId)
+        // Even in standby, tapping falls back to the latest non-archived session.
+        assertEquals("old-done", initial.targetSessionId)
+
+        val emptyStandby = tracker.snapshot(emptyList(), emptyList(), emptyList(), busy = 0, nowMs = 6_000L)
+        assertEquals(KeepAliveWorkKind.STANDBY, emptyStandby.kind)
+        assertNull(emptyStandby.targetSessionId)
+    }
+
+    @Test fun remembersLastActiveAndVisibleSessionForDirectReturn() {
+        val tracker = KeepAliveWorkTracker(serviceStartedAtMs = 0L, initialForeground = true)
+        val s1 = session("s1", SessionStatus.IDLE)
+        val s2 = session("s2", SessionStatus.IDLE)
+        tracker.setVisibleSession("s2")
+
+        val snap = tracker.snapshot(listOf(container("c1", running = true)), emptyList(), listOf(s1, s2), busy = 0, nowMs = 1_000L)
+        assertEquals(KeepAliveWorkKind.CONTAINER_RUNNING, snap.kind)
+        assertEquals("s2", snap.targetSessionId)
+
+        // Refresh interval steps down to minute boundaries after 60s.
+        val minSnap = tracker.snapshot(listOf(container("c1", running = true)), emptyList(), listOf(s1, s2), busy = 0, nowMs = 66_000L)
+        assertEquals(55_000L, tracker.nextRefreshDelayMs(minSnap, 66_000L))
     }
 
     @Test fun backgroundCompletionAndFailureLatchUntilHostReturnsToForeground() {

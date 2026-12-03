@@ -335,6 +335,10 @@ class ContainerForegroundService : Service() {
         floatingOverlay?.onHostForegroundChanged(inForeground)
     }
 
+    internal fun onVisibleSessionChanged(sessionId: String?) {
+        floatingOverlay?.onVisibleSessionChanged(sessionId)
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         floatingOverlay?.onConfigurationChanged()
@@ -364,12 +368,14 @@ class ContainerForegroundService : Service() {
             return
         }
         try {
+            val appOwner = application as WawLinkApplication
             val controller = current ?: KeepAliveFloatingOverlay(
                 context = this,
                 coordinator = coordinator,
                 scope = scope,
                 serviceStartedAtMs = serviceStartedAtMs,
-                isHostInForeground = { (application as WawLinkApplication).isHostInForeground },
+                isHostInForeground = { appOwner.isHostInForeground },
+                initialVisibleSessionId = appOwner.lastVisibleSessionId,
             ).also { floatingOverlay = it }
             controller.show(mode)
             check(controller.isAttached && controller.attachedMode == mode) { "未能显示悬浮窗" }

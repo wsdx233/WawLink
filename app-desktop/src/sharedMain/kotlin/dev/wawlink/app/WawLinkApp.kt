@@ -117,7 +117,8 @@ fun WawLinkApp(app: AppCoordinator, files: HostFiles, navigation: HostNavigation
     val attachmentNavigation = remember { HostNavigation() }
     LaunchedEffect(notificationRequest, page, fileOpenRequest, linkedDirectory, containerAttachmentPick, homeNavigation.canLeave()) {
         notificationRequest?.let { request ->
-            val safe = (page == "home" && homeNavigation.canLeave() || page == "chat") &&
+            val safe = (page == "home" && homeNavigation.canLeave() ||
+                page in setOf("chat", "hub", "appearance", "keepalive", "about", "readiness", "content-search")) &&
                 fileOpenRequest == null && linkedDirectory == null && containerAttachmentPick == null
             if (!safe) {
                 if (deferredNotification != request.sequence) {

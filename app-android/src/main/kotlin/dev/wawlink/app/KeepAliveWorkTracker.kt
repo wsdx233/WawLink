@@ -30,13 +30,11 @@ internal data class KeepAliveWorkSnapshot(
 
 internal fun formatFloatingDuration(seconds: Int): String {
     val safe = seconds.coerceAtLeast(0)
-    val hours = safe / 3600
-    val minutes = (safe % 3600) / 60
-    val secs = safe % 60
-    return if (hours > 0) {
-        "$hours:${minutes.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}"
-    } else {
-        "${minutes.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}"
+    return when {
+        safe < 60 -> "${safe}s"
+        safe < 3600 -> "${safe / 60}m"
+        safe < 86_400 -> "${safe / 3600}h"
+        else -> "${safe / 86_400}d"
     }
 }
 
@@ -65,11 +63,21 @@ internal class KeepAliveWorkTracker(
     private var deploymentSinceMs: Long? = null
     private var busySinceMs: Long? = null
     private var terminalLatch: TerminalLatch? = null
+    private var lastActiveSessionId: String? = null
 
     fun setForeground(inForeground: Boolean) {
         isForeground = inForeground
         if (inForeground && terminalLatch?.clearOnForeground == true) {
             terminalLatch = null
+        }
+    }
+
+    fun setVisibleSession(sessionId: String?) {
+        if (!sessionId.isNullOrBlank()) {
+            lastActiveSessionId = sessionId
+            if (terminalLatch?.sessionId == sessionId) {
+                terminalLatch = null
+            }
         }
     }
 
@@ -105,6 +113,9 @@ internal class KeepAliveWorkTracker(
         sessionAnchorsMs.keys.retainAll(ids)
         if (terminalLatch != null && terminalLatch!!.sessionId !in ids) {
             terminalLatch = null
+        }
+        if (lastActiveSessionId != null && lastActiveSessionId !in ids) {
+            lastActiveSessionId = null
         }
 
         for (session in sessions) {
@@ -159,6 +170,7 @@ internal class KeepAliveWorkTracker(
         if (waitingSessions.isNotEmpty()) {
             val answerSession = waitingSessions.firstOrNull { hasUnresolvedAsk(it.state.feed) }
             val target = answerSession ?: waitingSessions.first()
+            lastActiveSessionId = target.record.id
             return KeepAliveWorkSnapshot(
                 kind = if (answerSession != null) KeepAliveWorkKind.WAITING_ANSWER else KeepAliveWorkKind.WAITING_APPROVAL,
                 label = if (answerSession != null) "待回答" else "待批准",
@@ -171,6 +183,7 @@ internal class KeepAliveWorkTracker(
 
         if (runningSessions.isNotEmpty()) {
             val primary = runningSessions.first()
+            lastActiveSessionId = primary.record.id
             return KeepAliveWorkSnapshot(
                 kind = KeepAliveWorkKind.RUNNING,
                 label = if (runningSessions.size > 1) "${runningSessions.size}任务" else "工作中",
@@ -181,6 +194,9 @@ internal class KeepAliveWorkTracker(
             )
         }
 
+        val fallbackSessionId = lastActiveSessionId?.takeIf { it in ids }
+            ?: sessions.firstOrNull { !it.record.archived }?.record?.id
+
         if (hasActiveDeployment) {
             return KeepAliveWorkSnapshot(
                 kind = KeepAliveWorkKind.DEPLOYING,
@@ -188,6 +204,7 @@ internal class KeepAliveWorkTracker(
                 icon = "downloading",
                 elapsedSec = secondsBetween(deploymentSinceMs ?: nowMs, nowMs),
                 ticking = true,
+                targetSessionId = fallbackSessionId,
             )
         }
 
@@ -198,10 +215,12 @@ internal class KeepAliveWorkTracker(
                 icon = "sync",
                 elapsedSec = secondsBetween(busySinceMs ?: nowMs, nowMs),
                 ticking = true,
+                targetSessionId = fallbackSessionId,
             )
         }
 
         terminalLatch?.let { latch ->
+            lastActiveSessionId = latch.sessionId
             return KeepAliveWorkSnapshot(
                 kind = latch.kind,
                 label = if (latch.kind == KeepAliveWorkKind.FAILED) "已出错" else "已完成",
@@ -219,6 +238,7 @@ internal class KeepAliveWorkTracker(
                 icon = "terminal",
                 elapsedSec = secondsBetween(containerRunningSinceMs ?: nowMs, nowMs),
                 ticking = true,
+                targetSessionId = fallbackSessionId,
             )
         }
 
@@ -228,11 +248,20 @@ internal class KeepAliveWorkTracker(
             icon = "shield",
             elapsedSec = secondsBetween(serviceStartedAtMs, nowMs),
             ticking = true,
+            targetSessionId = fallbackSessionId,
         )
     }
 
     fun nextRefreshDelayMs(snapshot: KeepAliveWorkSnapshot, nowMs: Long): Long? {
-        if (snapshot.ticking) return 1_000L
+        if (snapshot.ticking) {
+            val sec = snapshot.elapsedSec.coerceAtLeast(0)
+            return when {
+                sec < 60 -> 1_000L
+                sec < 3600 -> ((60 - (sec % 60)).coerceAtLeast(1) * 1_000L)
+                sec < 86_400 -> ((3600 - (sec % 3600)).coerceAtLeast(1).coerceAtMost(60) * 1_000L)
+                else -> 60_000L
+            }
+        }
         val latch = terminalLatch ?: return null
         if (latch.clearOnForeground) return null
         val remaining = FOREGROUND_LATCH_MS - (nowMs - latch.latchedAtMs)

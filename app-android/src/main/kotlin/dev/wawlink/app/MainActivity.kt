@@ -83,7 +83,12 @@ class MainActivity : ComponentActivity(), HostFiles {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 try {
                     owner.onHostForegroundChanged(true)
-                    launch { navigation.taskSessions.visibleSession.collect(owner.sessionTaskNotifications::showSession) }
+                    launch {
+                        navigation.taskSessions.visibleSession.collect { sessionId ->
+                            owner.sessionTaskNotifications.showSession(sessionId)
+                            owner.onVisibleSessionChanged(sessionId)
+                        }
+                    }
                     app.keepScreenOn.collect { enabled ->
                         if (enabled) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

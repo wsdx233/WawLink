@@ -28,6 +28,8 @@ class WawLinkApplication : Application() {
     private var containerServiceStartPending = false
     internal var isHostInForeground: Boolean = false
         private set
+    internal var lastVisibleSessionId: String? = null
+        private set
     override fun onCreate() {
         super.onCreate()
         val data = File(filesDir, "wawlink")
@@ -77,6 +79,11 @@ class WawLinkApplication : Application() {
     internal fun onHostForegroundChanged(inForeground: Boolean) {
         isHostInForeground = inForeground
         containerService?.onHostForegroundChanged(inForeground)
+    }
+
+    internal fun onVisibleSessionChanged(sessionId: String?) {
+        if (!sessionId.isNullOrBlank()) lastVisibleSessionId = sessionId
+        containerService?.onVisibleSessionChanged(sessionId)
     }
 
     internal fun onHostResumed() {

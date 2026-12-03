@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -320,13 +321,40 @@ class ContainerForegroundServiceTest {
         assertEquals(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, ballParams.type)
         assertTrue(ballParams.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE != 0)
         assertEquals(0, ballParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+        val expectedWindowPx = (56f * service.resources.displayMetrics.density).toInt()
+        assertEquals(expectedWindowPx, ballParams.width)
+        assertEquals(expectedWindowPx, ballParams.height)
         val initialDesc = findContentDescription(ballRoot).orEmpty()
-        assertTrue("Expected standby label in '$initialDesc'", initialDesc.contains("保活中"))
+        assertTrue("Expected compact standby duration in '$initialDesc'", initialDesc.contains("保活中") && initialDesc.contains("0s"))
 
-        // Advance virtual time and verify live duration ticks on the floating ball.
-        idle(65_000)
+        // Advance virtual time and verify compact minute/hour formatting ticks on the floating ball.
+        idle(30_000)
+        val thirtySecDesc = findContentDescription(ballRoot).orEmpty()
+        assertTrue("Expected 30s in '$thirtySecDesc'", thirtySecDesc.contains("30s"))
+
+        idle(35_000)
         val tickedDesc = findContentDescription(ballRoot).orEmpty()
-        assertTrue("Expected elapsed duration in '$tickedDesc'", tickedDesc.contains("01:05"))
+        assertTrue("Expected compact 1m duration in '$tickedDesc'", tickedDesc.contains("1m"))
+
+        // Tapping the ball opens MainActivity directly (and targets the active session when available).
+        val records = ReflectionHelpers.getField<kotlinx.coroutines.flow.MutableStateFlow<List<SessionRecord>>>(app.coordinator, "records")
+        records.value = listOf(
+            SessionRecord(id = "sess-active", title = "活跃任务", containerId = "c1", workspace = "/workspace"),
+        )
+        await { app.coordinator.sessions.value.any { it.record.id == "sess-active" } }
+        main.runCurrent()
+
+        val down = MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_DOWN, 20f, 20f, 0)
+        val up = MotionEvent.obtain(0L, 50L, MotionEvent.ACTION_UP, 20f, 20f, 0)
+        ballRoot.dispatchTouchEvent(down)
+        ballRoot.dispatchTouchEvent(up)
+        down.recycle()
+        up.recycle()
+        val launched = shadowOf(app as Application).nextStartedActivity
+        assertNotNull(launched)
+        assertEquals(MainActivity::class.java.name, launched.component?.className)
+        assertEquals(SessionTaskNotifications.OPEN_SESSION, launched.action)
+        assertEquals("sess-active", SessionTaskNotifications.sessionFrom(launched))
 
         // Switch seamlessly to 1x1 invisible transparent overlay.
         app.coordinator.updateKeepAlive(

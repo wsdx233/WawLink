@@ -10,6 +10,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
@@ -58,10 +59,13 @@ internal class KeepAliveFloatingOverlay(
     private val scope: CoroutineScope,
     serviceStartedAtMs: Long,
     private val isHostInForeground: () -> Boolean,
+    initialVisibleSessionId: String? = null,
     private val clockMs: () -> Long = SystemClock::elapsedRealtime,
 ) {
     private val windowManager = context.getSystemService(WindowManager::class.java)
-    private val tracker = KeepAliveWorkTracker(serviceStartedAtMs, isHostInForeground())
+    private val tracker = KeepAliveWorkTracker(serviceStartedAtMs, isHostInForeground()).apply {
+        setVisibleSession(initialVisibleSessionId)
+    }
     private var attachedView: View? = null
     private var attachedParams: WindowManager.LayoutParams? = null
     private var ballView: FloatingBallCircleView? = null
@@ -121,6 +125,13 @@ internal class KeepAliveFloatingOverlay(
 
     fun onHostForegroundChanged(inForeground: Boolean) {
         tracker.setForeground(inForeground)
+        if (attachedMode == KeepAliveFloatingWindowMode.BALL) {
+            refreshBallState()
+        }
+    }
+
+    fun onVisibleSessionChanged(sessionId: String?) {
+        tracker.setVisibleSession(sessionId)
         if (attachedMode == KeepAliveFloatingWindowMode.BALL) {
             refreshBallState()
         }
@@ -212,7 +223,7 @@ internal class KeepAliveFloatingOverlay(
         var startX = 0
         var startY = 0
         var dragging = false
-        circle.setOnTouchListener { view, event ->
+        container.setOnTouchListener { view, event ->
             val currentParams = attachedParams ?: return@setOnTouchListener false
             val rootView = attachedView ?: return@setOnTouchListener false
             when (event.actionMasked) {
@@ -385,7 +396,8 @@ internal class KeepAliveFloatingOverlay(
     }
 
     private fun openAppFromBall() {
-        val targetSession = lastSnapshot?.targetSessionId?.takeUnless { isHostInForeground() }
+        val targetSession = lastSnapshot?.targetSessionId
+            ?: coordinator.sessions.value.firstOrNull { !it.record.archived }?.record?.id
         val intent = Intent(context, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             if (targetSession != null) {
@@ -488,8 +500,8 @@ internal class KeepAliveFloatingOverlay(
     private fun dp(value: Float): Float = value * context.resources.displayMetrics.density
 
     companion object {
-        private const val BALL_DIAMETER_DP = 68f
-        private const val SHADOW_PADDING_DP = 9f
+        private const val BALL_DIAMETER_DP = 44f
+        private const val SHADOW_PADDING_DP = 6f
         private const val EDGE_MARGIN_DP = 0f
 
         @Volatile
@@ -505,9 +517,7 @@ private class FloatingBallCircleView(context: Context) : View(context) {
         val border: Int,
         val ringTrack: Int,
         val ringAccent: Int,
-        val icon: Int,
-        val label: Int,
-        val duration: Int,
+        val content: Int,
         val strokeWidthDp: Float,
     )
 
@@ -519,13 +529,15 @@ private class FloatingBallCircleView(context: Context) : View(context) {
     }
     private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
-        textSize = 17f * density
+        textSize = 23f * density
     }
-    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textAlign = Paint.Align.CENTER
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    private val checkCirclePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val checkStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
     }
+    private val checkPath = Path()
     private val durationPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -549,21 +561,21 @@ private class FloatingBallCircleView(context: Context) : View(context) {
     private var activeAnimationMode: Int = ANIM_NONE
 
     init {
-        elevation = 6f * density
+        elevation = 4.5f * density
         outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
                 outline.setOval(0, 0, view.width, view.height)
             }
         }
         clipToOutline = true
-        isClickable = true
+        isClickable = false
         isFocusable = false
     }
 
     fun setSymbolTypeface(typeface: Typeface) {
         symbolTypeface = typeface
         iconPaint.typeface = typeface
-        invalidate()
+        if (snapshot.kind == KeepAliveWorkKind.COMPLETED) invalidate()
     }
 
     fun updateTheme(scheme: AgentColorScheme, dark: Boolean) {
@@ -574,12 +586,15 @@ private class FloatingBallCircleView(context: Context) : View(context) {
 
     fun updateSnapshot(next: KeepAliveWorkSnapshot) {
         val kindChanged = snapshot.kind != next.kind
-        val visualChanged = snapshot.kind != next.kind ||
-            snapshot.label != next.label ||
-            snapshot.icon != next.icon ||
-            snapshot.elapsedSec != next.elapsedSec
+        val prevText = formatFloatingDuration(snapshot.elapsedSec)
+        val nextText = formatFloatingDuration(next.elapsedSec)
+        val visualChanged = kindChanged || (next.kind != KeepAliveWorkKind.COMPLETED && prevText != nextText)
         snapshot = next
-        contentDescription = "WawLink ${next.label}，持续 ${formatFloatingDuration(next.elapsedSec)}，点击返回应用"
+        contentDescription = if (next.kind == KeepAliveWorkKind.COMPLETED) {
+            "WawLink 已完成，点击返回活跃会话"
+        } else {
+            "WawLink ${next.label}，持续 $nextText，点击返回活跃会话"
+        }
         if (kindChanged) syncStatusAnimator()
         if (visualChanged) invalidate()
     }
@@ -606,13 +621,13 @@ private class FloatingBallCircleView(context: Context) : View(context) {
 
     fun animatePress(pressed: Boolean) {
         if (!ValueAnimator.areAnimatorsEnabled()) {
-            scaleX = if (pressed) 0.93f else 1f
-            scaleY = if (pressed) 0.93f else 1f
+            scaleX = if (pressed) 0.92f else 1f
+            scaleY = if (pressed) 0.92f else 1f
             return
         }
         animate()
-            .scaleX(if (pressed) 0.93f else 1f)
-            .scaleY(if (pressed) 0.93f else 1f)
+            .scaleX(if (pressed) 0.92f else 1f)
+            .scaleY(if (pressed) 0.92f else 1f)
             .setDuration(if (pressed) 110L else 180L)
             .setInterpolator(if (pressed) PathInterpolator(0.2f, 0f, 0f, 1f) else PathInterpolator(0.05f, 0.7f, 0.1f, 1f))
             .start()
@@ -653,7 +668,7 @@ private class FloatingBallCircleView(context: Context) : View(context) {
                 }
             }
             ANIM_PULSE -> {
-                statusAnimator = ValueAnimator.ofFloat(0.45f, 1f).apply {
+                statusAnimator = ValueAnimator.ofFloat(0.42f, 1f).apply {
                     duration = 1000L
                     repeatCount = ValueAnimator.INFINITE
                     repeatMode = ValueAnimator.REVERSE
@@ -719,35 +734,37 @@ private class FloatingBallCircleView(context: Context) : View(context) {
             }
         }
 
-        // Top slot: Material Symbols icon (or subtle status indicator dot until font loads)
-        val iconCenterY = cy - radius * 0.44f
-        val glyph = SYMBOL_GLYPHS[snapshot.icon]
-        if (symbolTypeface != null && glyph != null) {
-            iconPaint.color = palette.icon
-            iconPaint.textSize = 16.5f * density
-            val fm = iconPaint.fontMetrics
-            canvas.drawText(glyph, cx, iconCenterY - (fm.ascent + fm.descent) * 0.5f, iconPaint)
-        } else {
-            dotPaint.color = palette.icon
-            canvas.drawCircle(cx, iconCenterY, 4.2f * density, dotPaint)
+        if (snapshot.kind == KeepAliveWorkKind.COMPLETED) {
+            drawCompletedCheck(canvas, cx, cy, radius, palette)
+            return
         }
 
-        // Middle slot: concise Chinese work status
-        val labelCenterY = cy + radius * 0.05f
-        val maxLabelWidth = radius * 1.62f
-        labelPaint.color = palette.label
-        fitTextSize(labelPaint, snapshot.label, 11.2f * density, 8.5f * density, maxLabelWidth)
-        val labelFm = labelPaint.fontMetrics
-        canvas.drawText(snapshot.label, cx, labelCenterY - (labelFm.ascent + labelFm.descent) * 0.5f, labelPaint)
-
-        // Bottom slot: tabular elapsed duration
         val durationText = formatFloatingDuration(snapshot.elapsedSec)
-        val durationCenterY = cy + radius * 0.47f
-        val maxDurationWidth = radius * 1.38f
-        durationPaint.color = palette.duration
-        fitTextSize(durationPaint, durationText, 10.2f * density, 8.0f * density, maxDurationWidth)
-        val durationFm = durationPaint.fontMetrics
-        canvas.drawText(durationText, cx, durationCenterY - (durationFm.ascent + durationFm.descent) * 0.5f, durationPaint)
+        val maxDurationWidth = radius * 1.48f
+        durationPaint.color = palette.content
+        fitTextSize(durationPaint, durationText, 13.2f * density, 9.5f * density, maxDurationWidth)
+        val fm = durationPaint.fontMetrics
+        canvas.drawText(durationText, cx, cy - (fm.ascent + fm.descent) * 0.5f, durationPaint)
+    }
+
+    private fun drawCompletedCheck(canvas: Canvas, cx: Float, cy: Float, radius: Float, palette: BallPalette) {
+        if (symbolTypeface != null) {
+            iconPaint.color = palette.content
+            iconPaint.textSize = 23f * density
+            val fm = iconPaint.fontMetrics
+            canvas.drawText(CHECK_CIRCLE_GLYPH, cx, cy - (fm.ascent + fm.descent) * 0.5f, iconPaint)
+            return
+        }
+        val badgeRadius = radius * 0.45f
+        checkCirclePaint.color = palette.content
+        canvas.drawCircle(cx, cy, badgeRadius, checkCirclePaint)
+        checkStrokePaint.color = palette.fill
+        checkStrokePaint.strokeWidth = 2.0f * density
+        checkPath.reset()
+        checkPath.moveTo(cx - badgeRadius * 0.42f, cy + badgeRadius * 0.02f)
+        checkPath.lineTo(cx - badgeRadius * 0.10f, cy + badgeRadius * 0.34f)
+        checkPath.lineTo(cx + badgeRadius * 0.46f, cy - badgeRadius * 0.28f)
+        canvas.drawPath(checkPath, checkStrokePaint)
     }
 
     private fun fitTextSize(paint: Paint, text: String, preferredPx: Float, minPx: Float, maxWidth: Float) {
@@ -768,82 +785,65 @@ private class FloatingBallCircleView(context: Context) : View(context) {
                     border = withAlpha(onPrimary, 0.25f),
                     ringTrack = withAlpha(onPrimary, 0.24f),
                     ringAccent = withAlpha(onPrimary, 0.92f),
-                    icon = onPrimary,
-                    label = onPrimary,
-                    duration = withAlpha(onPrimary, 0.88f),
-                    strokeWidthDp = 2.6f,
+                    content = onPrimary,
+                    strokeWidthDp = 2.4f,
                 )
             }
             KeepAliveWorkKind.WAITING_ANSWER,
             KeepAliveWorkKind.WAITING_APPROVAL -> {
-                val content = agentContainerContentColor(c.warnContainer).toArgb()
-                val warn = c.warn.toArgb()
+                val content = agentContainerContentColor(c.warn).toArgb()
                 BallPalette(
-                    fill = c.warnContainer.toArgb(),
-                    border = warn,
-                    ringTrack = withAlpha(warn, 0.24f),
-                    ringAccent = warn,
-                    icon = warn,
-                    label = content,
-                    duration = withAlpha(content, 0.84f),
-                    strokeWidthDp = 2.6f,
+                    fill = c.warn.toArgb(),
+                    border = withAlpha(content, 0.92f),
+                    ringTrack = withAlpha(content, 0.24f),
+                    ringAccent = content,
+                    content = content,
+                    strokeWidthDp = 2.4f,
                 )
             }
             KeepAliveWorkKind.DEPLOYING,
             KeepAliveWorkKind.BUSY -> {
                 val primary = c.primary.toArgb()
-                val content = c.onPrimaryContainer.toArgb()
                 BallPalette(
                     fill = c.primaryContainer.toArgb(),
                     border = withAlpha(primary, 0.35f),
                     ringTrack = withAlpha(primary, 0.22f),
                     ringAccent = primary,
-                    icon = primary,
-                    label = content,
-                    duration = withAlpha(content, 0.82f),
-                    strokeWidthDp = 2.5f,
+                    content = c.onPrimaryContainer.toArgb(),
+                    strokeWidthDp = 2.4f,
                 )
             }
             KeepAliveWorkKind.CONTAINER_RUNNING -> {
-                val fill = (if (darkTheme) c.surfaceContainerHigh else c.surface).toArgb()
-                val tertiary = c.tertiary.toArgb()
-                BallPalette(
-                    fill = fill,
-                    border = tertiary,
-                    ringTrack = withAlpha(tertiary, 0.22f),
-                    ringAccent = tertiary,
-                    icon = tertiary,
-                    label = c.onSurface.toArgb(),
-                    duration = c.onSurfaceVariant.toArgb(),
-                    strokeWidthDp = 2.0f,
-                )
-            }
-            KeepAliveWorkKind.COMPLETED -> {
-                val content = agentContainerContentColor(c.tertiaryContainer).toArgb()
                 val tertiary = c.tertiary.toArgb()
                 BallPalette(
                     fill = c.tertiaryContainer.toArgb(),
                     border = tertiary,
                     ringTrack = withAlpha(tertiary, 0.22f),
                     ringAccent = tertiary,
-                    icon = tertiary,
-                    label = content,
-                    duration = withAlpha(content, 0.84f),
+                    content = agentContainerContentColor(c.tertiaryContainer).toArgb(),
+                    strokeWidthDp = 2.0f,
+                )
+            }
+            KeepAliveWorkKind.COMPLETED -> {
+                val tertiary = c.tertiary.toArgb()
+                BallPalette(
+                    fill = c.tertiaryContainer.toArgb(),
+                    border = tertiary,
+                    ringTrack = withAlpha(tertiary, 0.22f),
+                    ringAccent = tertiary,
+                    content = tertiary,
                     strokeWidthDp = 2.0f,
                 )
             }
             KeepAliveWorkKind.FAILED -> {
-                val content = c.material.onErrorContainer.toArgb()
-                val error = c.error.toArgb()
+                val onError = c.material.onError.toArgb()
                 BallPalette(
-                    fill = c.errorContainer.toArgb(),
-                    border = error,
-                    ringTrack = withAlpha(error, 0.22f),
-                    ringAccent = error,
-                    icon = error,
-                    label = content,
-                    duration = withAlpha(content, 0.84f),
-                    strokeWidthDp = 2.2f,
+                    fill = c.error.toArgb(),
+                    border = withAlpha(onError, 0.32f),
+                    ringTrack = withAlpha(onError, 0.22f),
+                    ringAccent = onError,
+                    content = onError,
+                    strokeWidthDp = 2.0f,
                 )
             }
             KeepAliveWorkKind.STANDBY -> {
@@ -853,9 +853,7 @@ private class FloatingBallCircleView(context: Context) : View(context) {
                     border = c.outlineVariant.toArgb(),
                     ringTrack = c.outlineVariant.toArgb(),
                     ringAccent = c.primary.toArgb(),
-                    icon = c.primary.toArgb(),
-                    label = c.onSurface.toArgb(),
-                    duration = c.onSurfaceVariant.toArgb(),
+                    content = c.onSurfaceVariant.toArgb(),
                     strokeWidthDp = 1.6f,
                 )
             }
@@ -872,17 +870,6 @@ private class FloatingBallCircleView(context: Context) : View(context) {
         private const val ANIM_NONE = 0
         private const val ANIM_SPIN = 1
         private const val ANIM_PULSE = 2
-
-        private val SYMBOL_GLYPHS = mapOf(
-            "smart_toy" to "\uF06C",
-            "help" to "\uE8FD",
-            "gpp_maybe" to "\uF014",
-            "downloading" to "\uF001",
-            "sync" to "\uE627",
-            "terminal" to "\uEB8E",
-            "check_circle" to "\uF0BE",
-            "error" to "\uF8B6",
-            "shield" to "\uE9E0",
-        )
+        private const val CHECK_CIRCLE_GLYPH = "\uF0BE"
     }
 }
