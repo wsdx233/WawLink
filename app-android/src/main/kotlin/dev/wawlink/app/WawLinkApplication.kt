@@ -26,6 +26,8 @@ class WawLinkApplication : Application() {
     private var containerService: ContainerForegroundService? = null
     private var retryContainerServiceOnResume = false
     private var containerServiceStartPending = false
+    internal var isHostInForeground: Boolean = false
+        private set
     override fun onCreate() {
         super.onCreate()
         val data = File(filesDir, "wawlink")
@@ -72,7 +74,13 @@ class WawLinkApplication : Application() {
         }
     }
 
+    internal fun onHostForegroundChanged(inForeground: Boolean) {
+        isHostInForeground = inForeground
+        containerService?.onHostForegroundChanged(inForeground)
+    }
+
     internal fun onHostResumed() {
+        containerService?.onHostResumed()
         if (!retryContainerServiceOnResume) return
         mainHandler.post {
             if (retryContainerServiceOnResume) startContainerServiceIfNeeded()
@@ -98,6 +106,7 @@ class WawLinkApplication : Application() {
             coordinator.showError(error)
             coordinator.updateKeepAliveStatus {
                 it.copy(serviceRunning = false, wakeLockHeld = false, wifiLockHeld = false, silentAudioPlaying = false,
+                    floatingWindowActive = false, floatingWindowMode = null,
                     error = "前台服务：${error.message ?: error.javaClass.simpleName}")
             }
         }

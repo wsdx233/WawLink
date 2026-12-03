@@ -82,12 +82,14 @@ class MainActivity : ComponentActivity(), HostFiles {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 try {
+                    owner.onHostForegroundChanged(true)
                     launch { navigation.taskSessions.visibleSession.collect(owner.sessionTaskNotifications::showSession) }
                     app.keepScreenOn.collect { enabled ->
                         if (enabled) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     }
                 } finally {
+                    owner.onHostForegroundChanged(false)
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     owner.sessionTaskNotifications.showSession(null)
                 }
@@ -135,20 +137,27 @@ class MainActivity : ComponentActivity(), HostFiles {
     }
     override fun onResume() {
         super.onResume()
-        refreshBatteryOptimizationStatus()
+        refreshKeepAliveSystemStatus()
         (application as WawLinkApplication).onHostResumed()
     }
-    private fun refreshBatteryOptimizationStatus(): Boolean {
+    private fun refreshKeepAliveSystemStatus(): Boolean {
         val ignoring = getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(packageName) == true
+        val overlay = runCatching { Settings.canDrawOverlays(this) }.getOrDefault(false)
         (application as WawLinkApplication).coordinator.updateKeepAliveStatus {
-            it.copy(ignoringBatteryOptimizations = ignoring)
+            it.copy(ignoringBatteryOptimizations = ignoring, overlayPermissionGranted = overlay)
         }
         return ignoring
     }
     override fun openBatteryOptimizationSettings() {
-        val ignoring = refreshBatteryOptimizationStatus()
+        val ignoring = refreshKeepAliveSystemStatus()
         if (!ignoring && tryOpenSettings(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))) return
         if (tryOpenSettings(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))) return
+        openApplicationSettings()
+    }
+    override fun openOverlayPermissionSettings() {
+        refreshKeepAliveSystemStatus()
+        if (tryOpenSettings(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))) return
+        if (tryOpenSettings(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))) return
         openApplicationSettings()
     }
     override fun openAutoStartSettings() {

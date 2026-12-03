@@ -113,14 +113,36 @@ class AppCoordinatorAppearanceTest {
     }
 
     @Test fun keepAliveSettingsSurviveReopenAndUnrelatedPreferenceChanges() = runBlocking {
-        val enabled = KeepAliveSettings(enabled = true, wakeLock = true, wifiLock = false, silentAudio = true)
-        val disabled = KeepAliveSettings(enabled = false, wakeLock = false, wifiLock = true, silentAudio = false)
+        val enabled = KeepAliveSettings(
+            enabled = true,
+            wakeLock = true,
+            wifiLock = false,
+            silentAudio = true,
+            floatingWindow = true,
+            floatingWindowMode = KeepAliveFloatingWindowMode.TRANSPARENT,
+        )
+        val disabled = KeepAliveSettings(
+            enabled = false,
+            wakeLock = false,
+            wifiLock = true,
+            silentAudio = false,
+            floatingWindow = false,
+            floatingWindowMode = KeepAliveFloatingWindowMode.BALL,
+        )
         Fixture(Properties()).use { fixture ->
             fixture.open().use { app ->
                 assertEquals(KeepAliveSettings(), app.keepAlive.value)
                 app.updateKeepAlive(enabled)
-                fixture.awaitSaved("keepAlive.enabled", "true")
-                app.updateKeepAliveStatus { it.copy(serviceRunning = true, wakeLockHeld = true) }
+                fixture.awaitSaved("keepAlive.floatingWindowMode", "TRANSPARENT")
+                app.updateKeepAliveStatus {
+                    it.copy(
+                        overlayPermissionGranted = true,
+                        serviceRunning = true,
+                        wakeLockHeld = true,
+                        floatingWindowActive = true,
+                        floatingWindowMode = KeepAliveFloatingWindowMode.TRANSPARENT,
+                    )
+                }
             }
             fixture.open().use { app ->
                 assertEquals(enabled, app.keepAlive.value)
@@ -128,7 +150,7 @@ class AppCoordinatorAppearanceTest {
                 app.updateDefaultAutoApprove(false)
                 fixture.awaitSaved("defaultAutoApprove", "false")
                 app.updateKeepAlive(disabled)
-                fixture.awaitSaved("keepAlive.wifiLock", "true")
+                fixture.awaitSaved("keepAlive.floatingWindowMode", "BALL")
             }
             fixture.open().use { app ->
                 assertEquals(disabled, app.keepAlive.value)
@@ -140,6 +162,20 @@ class AppCoordinatorAppearanceTest {
                 assertEquals(disabled, app.keepAlive.value)
                 assertTrue(app.appearance.value.darkTheme)
                 assertFalse(app.defaultAutoApprove.value)
+            }
+        }
+    }
+
+    @Test fun invalidSavedFloatingWindowModeFallsBackToBall() = runBlocking {
+        Fixture(Properties().apply {
+            setProperty("keepAlive.enabled", "true")
+            setProperty("keepAlive.floatingWindow", "true")
+            setProperty("keepAlive.floatingWindowMode", "UNKNOWN_MODE")
+        }).use { fixture ->
+            fixture.open().use { app ->
+                assertTrue(app.keepAlive.value.enabled)
+                assertTrue(app.keepAlive.value.floatingWindow)
+                assertEquals(KeepAliveFloatingWindowMode.BALL, app.keepAlive.value.floatingWindowMode)
             }
         }
     }

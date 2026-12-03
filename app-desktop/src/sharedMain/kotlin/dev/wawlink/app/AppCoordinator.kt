@@ -29,7 +29,10 @@ interface HostFiles {
     suspend fun openFile(name: String, mimeType: String, write: suspend (java.io.OutputStream) -> Unit)
     fun openBatteryOptimizationSettings() { throw UnsupportedOperationException("当前平台不支持 Android 电池优化设置") }
     fun openAutoStartSettings() { throw UnsupportedOperationException("当前平台不支持 Android 自启动设置") }
+    fun openOverlayPermissionSettings() { throw UnsupportedOperationException("当前平台不支持 Android 悬浮窗权限设置") }
 }
+
+enum class KeepAliveFloatingWindowMode { BALL, TRANSPARENT }
 
 /** Opt-in foreground service retention, independent of container and session lifecycles. */
 data class KeepAliveSettings(
@@ -37,15 +40,20 @@ data class KeepAliveSettings(
     val wakeLock: Boolean = false,
     val wifiLock: Boolean = false,
     val silentAudio: Boolean = false,
+    val floatingWindow: Boolean = false,
+    val floatingWindowMode: KeepAliveFloatingWindowMode = KeepAliveFloatingWindowMode.BALL,
 )
 
 /** Live Android observations; acquired resources must never be restored from preferences. */
 data class KeepAliveStatus(
     val ignoringBatteryOptimizations: Boolean = false,
+    val overlayPermissionGranted: Boolean = false,
     val serviceRunning: Boolean = false,
     val wakeLockHeld: Boolean = false,
     val wifiLockHeld: Boolean = false,
     val silentAudioPlaying: Boolean = false,
+    val floatingWindowActive: Boolean = false,
+    val floatingWindowMode: KeepAliveFloatingWindowMode? = null,
     val error: String? = null,
 )
 
@@ -192,6 +200,10 @@ class AppCoordinator(val runtime: ContainerRuntime, val pool: OmpProcessPool, va
                 wakeLock = flag("keepAlive.wakeLock", false),
                 wifiLock = flag("keepAlive.wifiLock", false),
                 silentAudio = flag("keepAlive.silentAudio", false),
+                floatingWindow = flag("keepAlive.floatingWindow", false),
+                floatingWindowMode = runCatching {
+                    KeepAliveFloatingWindowMode.valueOf(p.getProperty("keepAlive.floatingWindowMode", KeepAliveFloatingWindowMode.BALL.name))
+                }.getOrDefault(KeepAliveFloatingWindowMode.BALL),
             )
             val metadata = Properties()
             File(dataDir, "sessions.properties").takeIf { it.exists() }?.inputStream()?.use(metadata::load)
@@ -708,6 +720,8 @@ class AppCoordinator(val runtime: ContainerRuntime, val pool: OmpProcessPool, va
         p["keepAlive.wakeLock"] = keepAlive.wakeLock.toString()
         p["keepAlive.wifiLock"] = keepAlive.wifiLock.toString()
         p["keepAlive.silentAudio"] = keepAlive.silentAudio.toString()
+        p["keepAlive.floatingWindow"] = keepAlive.floatingWindow.toString()
+        p["keepAlive.floatingWindowMode"] = keepAlive.floatingWindowMode.name
         p["uiScalePercent"] = current.effectiveUiScalePercent.toString()
         p["uiScaleBaseline"] = AgentAppearance.UI_SCALE_BASELINE_PERCENT.toString()
         p["colorSource"] = current.colorSource.name

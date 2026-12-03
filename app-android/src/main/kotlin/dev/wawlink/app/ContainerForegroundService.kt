@@ -5,6 +5,7 @@ import android.app.*
 import android.content.Intent
 import android.content.ComponentName
 import android.content.Context
+import android.content.res.Configuration
 import android.content.pm.ServiceInfo
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
@@ -14,6 +15,8 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -35,13 +38,18 @@ class ContainerForegroundService : Service() {
     private var wakeRequested = false
     private var wifiRequested = false
     private var audioRequested = false
+    private var overlayRequested = false
+    private var overlayRequestedMode: KeepAliveFloatingWindowMode? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var silentAudio: AudioTrack? = null
+    private var floatingOverlay: KeepAliveFloatingOverlay? = null
+    private var serviceStartedAtMs: Long = 0L
     private val errors = linkedMapOf<String, String>()
 
     override fun onCreate() {
         super.onCreate()
+        serviceStartedAtMs = SystemClock.elapsedRealtime()
         (application as WawLinkApplication).onContainerServiceCreated(this)
         // No settings, resources or idle shutdown before the system's foreground handshake.
         ensureForeground(withAudio = false, force = true)
@@ -88,6 +96,7 @@ class ContainerForegroundService : Service() {
         updateWakeLock(settings.enabled && settings.wakeLock)
         updateWifiLock(settings.enabled && settings.wifiLock)
         if (wantsAudio) updateAudio(canPlayAudio)
+        updateFloatingWindow(settings.enabled && settings.floatingWindow, settings.floatingWindowMode)
         publishStatus()
         if (coordinator.keepAlive.value.enabled || coordinator.active.value) {
             idleStop?.cancel()
@@ -318,10 +327,76 @@ class ContainerForegroundService : Service() {
         }
     }
 
+    internal fun onHostResumed() {
+        reconcile()
+    }
+
+    internal fun onHostForegroundChanged(inForeground: Boolean) {
+        floatingOverlay?.onHostForegroundChanged(inForeground)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        floatingOverlay?.onConfigurationChanged()
+    }
+
+    private fun canDrawOverlays(): Boolean = runCatching { Settings.canDrawOverlays(this) }.getOrDefault(false)
+
+    private fun updateFloatingWindow(requested: Boolean, mode: KeepAliveFloatingWindowMode) {
+        val permissionGranted = canDrawOverlays()
+        if (!requested) {
+            overlayRequested = false
+            overlayRequestedMode = null
+            errors.remove(OVERLAY)
+            releaseFloatingWindow()
+            return
+        }
+        val current = floatingOverlay
+        if (overlayRequested && overlayRequestedMode == mode && current != null && current.isAttached && current.attachedMode == mode && permissionGranted) {
+            return
+        }
+        overlayRequested = true
+        overlayRequestedMode = mode
+        errors.remove(OVERLAY)
+        if (!permissionGranted) {
+            releaseFloatingWindow()
+            recordFailure(OVERLAY, SecurityException("未授予悬浮窗权限"))
+            return
+        }
+        try {
+            val controller = current ?: KeepAliveFloatingOverlay(
+                context = this,
+                coordinator = coordinator,
+                scope = scope,
+                serviceStartedAtMs = serviceStartedAtMs,
+                isHostInForeground = { (application as WawLinkApplication).isHostInForeground },
+            ).also { floatingOverlay = it }
+            controller.show(mode)
+            check(controller.isAttached && controller.attachedMode == mode) { "未能显示悬浮窗" }
+        } catch (e: Exception) {
+            recordFailure(OVERLAY, e)
+            releaseFloatingWindow()
+        }
+    }
+
+    private fun releaseFloatingWindow() {
+        val overlay = floatingOverlay ?: return
+        try {
+            overlay.detach()
+        } catch (e: Exception) {
+            recordFailure(OVERLAY, e)
+        } finally {
+            floatingOverlay = null
+        }
+    }
+
     private fun releaseResources() {
         wakeRequested = false
         wifiRequested = false
         audioRequested = false
+        overlayRequested = false
+        overlayRequestedMode = null
+        releaseFloatingWindow()
         releaseAudio()
         releaseWifiLock()
         releaseWakeLock()
@@ -337,9 +412,21 @@ class ContainerForegroundService : Service() {
         val wakeHeld = wakeLock?.isHeld == true
         val wifiHeld = wifiLock?.isHeld == true
         val audioPlaying = silentAudio?.playState == AudioTrack.PLAYSTATE_PLAYING
+        val overlayPermission = canDrawOverlays()
+        val overlayActive = floatingOverlay?.isAttached == true
+        val overlayMode = floatingOverlay?.attachedMode?.takeIf { overlayActive }
         val error = errors.takeIf { it.isNotEmpty() }?.entries?.joinToString("\n") { "${it.key}: ${it.value}" }
         coordinator.updateKeepAliveStatus {
-            it.copy(serviceRunning = running, wakeLockHeld = wakeHeld, wifiLockHeld = wifiHeld, silentAudioPlaying = audioPlaying, error = error)
+            it.copy(
+                overlayPermissionGranted = overlayPermission,
+                serviceRunning = running,
+                wakeLockHeld = wakeHeld,
+                wifiLockHeld = wifiHeld,
+                silentAudioPlaying = audioPlaying,
+                floatingWindowActive = overlayActive,
+                floatingWindowMode = overlayMode,
+                error = error,
+            )
         }
     }
 
@@ -365,6 +452,7 @@ class ContainerForegroundService : Service() {
         private const val WAKE = "CPU 唤醒锁"
         private const val WIFI = "Wi-Fi 锁"
         private const val AUDIO = "静音播放"
+        private const val OVERLAY = "悬浮窗"
 
         internal fun validateStartConfiguration(context: Context) {
             fun requirePermission(permission: String) {

@@ -1,12 +1,26 @@
 package dev.wawlink.app
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -15,13 +29,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.wawlink.ui.AgentTopBar
+import dev.wawlink.ui.EmphAccelEasing
+import dev.wawlink.ui.EmphEasing
 import dev.wawlink.ui.ErrorMessage
 import dev.wawlink.ui.Symbol
 
 /** Android owns system settings and resources; Desktop never pretends to hold them. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun KeepAliveScreen(app: AppCoordinator, files: HostFiles, onBack: () -> Unit) {
     val settings by app.keepAlive.collectAsState()
@@ -33,7 +51,7 @@ internal fun KeepAliveScreen(app: AppCoordinator, files: HostFiles, onBack: () -
             verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
             if (!app.isAndroid) {
-                HostRow("仅支持 Android", "桌面端不使用 Android 前台服务、电源锁或自启动设置", "info")
+                HostRow("仅支持 Android", "桌面端不使用 Android 前台服务、悬浮窗、电源锁或自启动设置", "info")
             } else {
                 SectionLabel("后台运行", "shield")
                 HostRow("后台保活", "开启后，无活动任务时仍保持前台服务", "shield") {
@@ -65,7 +83,68 @@ internal fun KeepAliveScreen(app: AppCoordinator, files: HostFiles, onBack: () -
                     Switch(settings.silentAudio, { app.updateKeepAlive(app.keepAlive.value.copy(silentAudio = it)) },
                         enabled = settings.enabled, modifier = Modifier.semantics { contentDescription = "静音音频保活" })
                 }
+                Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLow, RoundedCornerShape(12.dp))) {
+                    HostRow("悬浮窗保活", when {
+                        settings.enabled && settings.floatingWindow && status.floatingWindowActive &&
+                            status.floatingWindowMode == KeepAliveFloatingWindowMode.BALL -> "状态悬浮球显示中"
+                        settings.enabled && settings.floatingWindow && status.floatingWindowActive &&
+                            status.floatingWindowMode == KeepAliveFloatingWindowMode.TRANSPARENT -> "透明悬浮窗运行中"
+                        settings.enabled && settings.floatingWindow && !status.overlayPermissionGranted -> "未授予悬浮窗权限，点击前往授权"
+                        settings.enabled && settings.floatingWindow -> "悬浮窗未显示"
+                        else -> "显示状态悬浮球或透明悬浮窗辅助保活"
+                    }, "picture_in_picture_alt", onClick = if (!status.overlayPermissionGranted) ({
+                        runCatching { files.openOverlayPermissionSettings() }.onFailure(app::showError)
+                    }) else null) {
+                        Switch(
+                            checked = settings.floatingWindow,
+                            onCheckedChange = { checked ->
+                                app.updateKeepAlive(app.keepAlive.value.copy(floatingWindow = checked))
+                                if (checked && !status.overlayPermissionGranted) {
+                                    runCatching { files.openOverlayPermissionSettings() }.onFailure(app::showError)
+                                }
+                            },
+                            enabled = settings.enabled,
+                            modifier = Modifier.semantics { contentDescription = "悬浮窗保活" },
+                        )
+                    }
+                    AnimatedVisibility(
+                        visible = settings.enabled && settings.floatingWindow,
+                        enter = expandVertically(tween(240, easing = EmphEasing)) + fadeIn(tween(180)),
+                        exit = shrinkVertically(tween(200, easing = EmphAccelEasing)) + fadeOut(tween(140)),
+                    ) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                                val modes = listOf(
+                                    KeepAliveFloatingWindowMode.BALL to "状态悬浮球",
+                                    KeepAliveFloatingWindowMode.TRANSPARENT to "透明悬浮窗",
+                                )
+                                modes.forEachIndexed { index, (mode, label) ->
+                                    SegmentedButton(
+                                        selected = settings.floatingWindowMode == mode,
+                                        onClick = { app.updateKeepAlive(app.keepAlive.value.copy(floatingWindowMode = mode)) },
+                                        shape = SegmentedButtonDefaults.itemShape(index, modes.size),
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                        colors = SegmentedButtonDefaults.colors(
+                                            activeContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                            activeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        ),
+                                        icon = { if (settings.floatingWindowMode == mode) Symbol("check", size = 20.dp) },
+                                    ) {
+                                        Text(label, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 SectionLabel("系统设置", "settings")
+                HostRow("悬浮窗权限", if (status.overlayPermissionGranted) "已授予悬浮窗权限" else "未授予悬浮窗权限", "layers",
+                    onClick = { runCatching { files.openOverlayPermissionSettings() }.onFailure(app::showError) }) {
+                    Symbol("chevron_right")
+                }
                 HostRow("电池优化", if (status.ignoringBatteryOptimizations) "已忽略电池优化" else "受电池优化限制", "battery_saver",
                     onClick = { runCatching { files.openBatteryOptimizationSettings() }.onFailure(app::showError) }) {
                     Symbol("chevron_right")

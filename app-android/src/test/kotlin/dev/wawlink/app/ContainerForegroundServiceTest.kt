@@ -11,6 +11,9 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
@@ -37,6 +40,8 @@ import org.robolectric.annotation.experimental.LazyApplication
 import org.robolectric.annotation.experimental.LazyApplication.LazyLoad
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowService
+import org.robolectric.shadows.ShadowSettings
+import org.robolectric.shadows.ShadowWindowManagerImpl
 import org.robolectric.util.ReflectionHelpers
 
 /** Production lifecycle code, with system-server decisions and Main time controlled by fixtures. */
@@ -52,6 +57,7 @@ class ContainerForegroundServiceTest {
     private var work: Job? = null
 
     @Before fun setUp() {
+        ShadowSettings.setCanDrawOverlays(false)
         app = RuntimeEnvironment.getApplication() as WawLinkApplication
         shadowOf(app as Application).grantPermissions(
             Manifest.permission.FOREGROUND_SERVICE, Manifest.permission.FOREGROUND_SERVICE_SPECIAL_USE,
@@ -87,6 +93,21 @@ class ContainerForegroundServiceTest {
     private fun state() = app.coordinator.keepAliveStatus.value
     private fun system(service: Service): ForegroundContractShadow = Shadow.extract(service)
     private fun start(service: ContainerForegroundService, id: Int = 1) = service.onStartCommand(Intent(app, service.javaClass), 0, id)
+    private fun overlayViews(service: Service): List<View> {
+        val shadow = Shadow.extract<ShadowWindowManagerImpl>(service.getSystemService(WindowManager::class.java))
+        return shadow.views.filter { view ->
+            (view.layoutParams as? WindowManager.LayoutParams)?.type == WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        }
+    }
+    private fun findContentDescription(view: View): String? {
+        view.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { return it }
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                findContentDescription(view.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
 
     @Test fun idleCreatePromotesButCannotStopBeforeTheFirstStartCommand() {
         val service = create()
@@ -270,6 +291,185 @@ class ContainerForegroundServiceTest {
         idle(301)
         assertEquals(6, system(service).stopSelfResultId)
         assertNull(system(service).lastForegroundNotification)
+    }
+
+    @Test fun floatingBallAndTransparentOverlayAttachSwitchAndDetachCleanly() {
+        ShadowSettings.setCanDrawOverlays(true)
+        app.coordinator.updateKeepAlive(
+            KeepAliveSettings(
+                enabled = true,
+                floatingWindow = true,
+                floatingWindowMode = KeepAliveFloatingWindowMode.BALL,
+            ),
+        )
+        await { app.coordinator.active.value }
+
+        val service = create()
+        // Optional overlay resources must never attach before the first start command.
+        assertFalse(state().floatingWindowActive)
+        assertTrue(overlayViews(service).isEmpty())
+
+        assertEquals(Service.START_STICKY, start(service))
+        assertTrue(state().overlayPermissionGranted)
+        assertTrue(state().floatingWindowActive)
+        assertEquals(KeepAliveFloatingWindowMode.BALL, state().floatingWindowMode)
+        assertNull(state().error)
+
+        val ballRoot = overlayViews(service).single()
+        val ballParams = ballRoot.layoutParams as WindowManager.LayoutParams
+        assertEquals(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, ballParams.type)
+        assertTrue(ballParams.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE != 0)
+        assertEquals(0, ballParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+        val initialDesc = findContentDescription(ballRoot).orEmpty()
+        assertTrue("Expected standby label in '$initialDesc'", initialDesc.contains("保活中"))
+
+        // Advance virtual time and verify live duration ticks on the floating ball.
+        idle(65_000)
+        val tickedDesc = findContentDescription(ballRoot).orEmpty()
+        assertTrue("Expected elapsed duration in '$tickedDesc'", tickedDesc.contains("01:05"))
+
+        // Switch seamlessly to 1x1 invisible transparent overlay.
+        app.coordinator.updateKeepAlive(
+            app.coordinator.keepAlive.value.copy(floatingWindowMode = KeepAliveFloatingWindowMode.TRANSPARENT),
+        )
+        await { state().floatingWindowMode == KeepAliveFloatingWindowMode.TRANSPARENT }
+        assertTrue(state().floatingWindowActive)
+        val transparentView = overlayViews(service).single()
+        val transparentParams = transparentView.layoutParams as WindowManager.LayoutParams
+        assertEquals(1, transparentParams.width)
+        assertEquals(1, transparentParams.height)
+        assertTrue(transparentParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE != 0)
+        assertTrue(transparentParams.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE != 0)
+        assertEquals(0.01f, transparentParams.alpha, 0.001f)
+
+        // Turning off floating window removes the overlay while keeping the foreground service active.
+        app.coordinator.updateKeepAlive(app.coordinator.keepAlive.value.copy(floatingWindow = false))
+        await { !state().floatingWindowActive }
+        assertNull(state().floatingWindowMode)
+        assertTrue(state().serviceRunning)
+        assertTrue(overlayViews(service).isEmpty())
+    }
+
+    @Test fun deniedOverlayPermissionKeepsForegroundServiceAndAttachesOnResume() {
+        ShadowSettings.setCanDrawOverlays(false)
+        app.coordinator.updateKeepAlive(
+            KeepAliveSettings(
+                enabled = true,
+                wakeLock = true,
+                floatingWindow = true,
+                floatingWindowMode = KeepAliveFloatingWindowMode.BALL,
+            ),
+        )
+        await { app.coordinator.active.value }
+
+        val service = create()
+        assertEquals(Service.START_STICKY, start(service))
+        assertTrue(state().serviceRunning)
+        assertTrue(state().wakeLockHeld)
+        assertFalse(state().overlayPermissionGranted)
+        assertFalse(state().floatingWindowActive)
+        assertNull(state().floatingWindowMode)
+        assertTrue(state().error.orEmpty().contains("未授予悬浮窗权限"))
+        assertTrue(overlayViews(service).isEmpty())
+
+        // User grants SYSTEM_ALERT_WINDOW and returns to WawLink.
+        ShadowSettings.setCanDrawOverlays(true)
+        app.onHostResumed()
+        main.runCurrent()
+
+        assertTrue(state().overlayPermissionGranted)
+        assertTrue(state().floatingWindowActive)
+        assertEquals(KeepAliveFloatingWindowMode.BALL, state().floatingWindowMode)
+        assertNull(state().error)
+        assertEquals(1, overlayViews(service).size)
+    }
+
+    @Test fun disablingKeepAliveDetachesFloatingOverlayWithoutStoppingActiveWork() {
+        ShadowSettings.setCanDrawOverlays(true)
+        val finish = CompletableDeferred<Unit>()
+        work = app.coordinator.launch { finish.await() }
+        await { app.coordinator.active.value }
+        app.coordinator.updateKeepAlive(
+            KeepAliveSettings(
+                enabled = true,
+                floatingWindow = true,
+                floatingWindowMode = KeepAliveFloatingWindowMode.BALL,
+            ),
+        )
+        val service = create()
+        start(service)
+        assertTrue(state().floatingWindowActive)
+        assertEquals(1, overlayViews(service).size)
+        val busyDesc = findContentDescription(overlayViews(service).single()).orEmpty()
+        assertTrue("Expected busy status in '$busyDesc'", busyDesc.contains("处理中"))
+
+        app.coordinator.updateKeepAlive(KeepAliveSettings())
+        await { !state().floatingWindowActive }
+        assertTrue(overlayViews(service).isEmpty())
+        assertTrue(work!!.isActive)
+        assertTrue(state().serviceRunning)
+        assertFalse(system(service).isStoppedBySelf)
+
+        finish.complete(Unit)
+        await { !app.coordinator.active.value }
+        idle(301)
+        await { idle(50); system(service).isStoppedBySelf }
+    }
+
+    @Test
+    @Config(shadows = [ForegroundContractShadow::class, ForegroundTestContext::class, ForegroundTestWifiManager::class, RejectingOverlayWindowManager::class])
+    fun windowManagerRejectionReportsErrorWithoutBreakingForegroundService() {
+        ShadowSettings.setCanDrawOverlays(true)
+        app.coordinator.updateKeepAlive(
+            KeepAliveSettings(
+                enabled = true,
+                wakeLock = true,
+                floatingWindow = true,
+                floatingWindowMode = KeepAliveFloatingWindowMode.BALL,
+            ),
+        )
+        await { app.coordinator.active.value }
+
+        val service = create()
+        assertEquals(Service.START_STICKY, start(service))
+        assertTrue(state().serviceRunning)
+        assertTrue(state().wakeLockHeld)
+        assertFalse(state().floatingWindowActive)
+        assertNull(state().floatingWindowMode)
+        assertTrue(state().error.orEmpty().contains("overlay token rejected"))
+        assertFalse(system(service).isStoppedBySelf)
+    }
+
+    @Test
+    @Config(sdk = [26])
+    fun legacyAndroidSupportsFloatingWindowKeepAliveAndCleansUpOnDestroy() {
+        ShadowSettings.setCanDrawOverlays(true)
+        app.coordinator.updateKeepAlive(
+            KeepAliveSettings(
+                enabled = true,
+                floatingWindow = true,
+                floatingWindowMode = KeepAliveFloatingWindowMode.BALL,
+            ),
+        )
+        await { app.coordinator.active.value }
+
+        val service = create()
+        start(service)
+        assertTrue(state().floatingWindowActive)
+        assertEquals(1, overlayViews(service).size)
+
+        controller!!.destroy()
+        controller = null
+        assertFalse(state().floatingWindowActive)
+        assertTrue(overlayViews(service).isEmpty())
+    }
+}
+
+@Implements(className = "android.view.WindowManagerImpl", isInAndroidSdk = false)
+class RejectingOverlayWindowManager : ShadowWindowManagerImpl() {
+    @Implementation
+    override fun addView(view: View, params: ViewGroup.LayoutParams) {
+        throw WindowManager.BadTokenException("overlay token rejected")
     }
 }
 
