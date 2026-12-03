@@ -1,5 +1,5 @@
 {
-  "prorootVersion": "andClaw-2.3.47",
+  "prorootVersion": "andClaw-2.3.77",
   "files": [
     {
       "file": "libandroid-shmem.so",
@@ -33,18 +33,18 @@
     },
     {
       "file": "libproroot-runtime.so",
-      "sha256": "eb736c4899ee52be02af5e23f965e49a184c9d8d749d9119f3ba0053ae66935f",
-      "bytes": 378472
+      "sha256": "4d83276e63fad6765ba5f0754c525c5823538a2106af1352618990b0b4a1c848",
+      "bytes": 522616
     },
     {
       "file": "libproroot-stub-loader.so",
-      "sha256": "e8b02850a26eec86859f03ec81d186f990f652ddf95ad2e99da9ed9bc5026567",
-      "bytes": 144184
+      "sha256": "08356d7d14cde23db0f294d3d1ab1e69371fe0162349d6fe0c0209be548b240a",
+      "bytes": 144920
     },
     {
       "file": "libproroot.so",
-      "sha256": "c676272495e148cca4e50545d95a72b73c46717be9e466c4f500214725c068e7",
-      "bytes": 48032
+      "sha256": "3261a0dedb75d7bccc90f7a86f451c155d265bcd7bb6a0e0c2333c2616f97bb9",
+      "bytes": 243776
     },
     {
       "file": "libtalloc.so",

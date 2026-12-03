@@ -105,6 +105,83 @@ class OmpInstallationTest {
         } finally { directory.deleteRecursively() }
     }
 
+    @Test fun aptPrerequisitesSkipAlreadyInstalledBasePackagesAndSkipAptWhenComplete() {
+        val directory = Files.createTempDirectory("wawlink-install-apt-filter-").toFile()
+        try {
+            val tools = File(directory, "tools").apply { mkdirs() }
+            File(directory, "os-release").writeText("ID=ubuntu\nVERSION_ID=24.04\n")
+            val caBundle = File(directory, "ca-certificates.crt").apply { writeText("cert\n") }
+            val log = File(directory, "apt.log")
+            val queryMode = File(directory, "query-mode")
+            fun executable(name: String, body: String) = File(tools, name).apply {
+                writeText("#!/bin/sh\n$body\n")
+                assertTrue(setExecutable(true))
+            }
+            executable("id", "echo 0")
+            executable("dpkg", "printf 'dpkg:%s:%s\\n' \"\${DEBIAN_FRONTEND:-}\" \"\$*\" >> '${log.path}'")
+            executable("dpkg-query", """
+                mode=$(cat '${queryMode.path}')
+                pkg=''
+                for arg in "${'$'}@"; do pkg="${'$'}arg"; done
+                if [ "${'$'}mode" = all ]; then
+                    printf 'install ok installed\n'
+                    exit 0
+                fi
+                case "${'$'}pkg" in
+                    ca-certificates|tar|gzip|coreutils|libstdc++6)
+                        printf 'install ok installed\n'
+                        exit 0
+                        ;;
+                    *) exit 1 ;;
+                esac
+            """.trimIndent())
+            executable("apt-get", """
+                printf 'apt:%s:%s\n' "${'$'}{DEBIAN_FRONTEND:-}" "${'$'}*" >> '${log.path}'
+                case "${'$'}*" in
+                    *install*) exit 44 ;;
+                esac
+                exit 0
+            """.trimIndent())
+            val script = OmpInstallation.command()
+                .replace("/etc/os-release", File(directory, "os-release").path)
+                .replace("/etc/ssl/certs/ca-certificates.crt", caBundle.path)
+                .replace("/opt", File(directory, "opt").path)
+                .replace("/usr", File(directory, "usr").path)
+                .replace(Regex("(?m)^export PATH=.*$"), "export PATH=${tools.path}:/usr/bin:/bin")
+            fun runInstaller(): Int {
+                val process = ProcessBuilder("/bin/sh", "-c", script).redirectErrorStream(true).start()
+                process.inputStream.use { it.readBytes() }
+                return process.waitFor()
+            }
+
+            queryMode.writeText("base-only")
+            assertEquals(44, runInstaller())
+            val partialLines = log.readLines()
+            assertEquals("dpkg:noninteractive:--configure -a", partialLines.first())
+            val installLine = partialLines.last()
+            assertTrue(installLine.startsWith("apt:noninteractive:install -y --no-install-recommends "), installLine)
+            val installedArgs = installLine.substringAfter("--no-install-recommends ").split(' ')
+            assertEquals(
+                listOf("curl", "git", "ripgrep", "jq", "xz-utils", "zstd", "libatomic1", "python3", "build-essential", "pkg-config", "nodejs", "npm"),
+                installedArgs,
+            )
+            assertTrue(!File(directory, "opt/.wawlink-omp-install.lock").exists())
+
+            log.delete()
+            queryMode.writeText("all")
+            // Fail right after prerequisites on the missing-command check so no download is attempted.
+            val emptyPathScript = script.replace(
+                "for tool in curl tar sha256sum sha512sum mktemp install node npm; do",
+                "exit 55\nfor tool in curl tar sha256sum sha512sum mktemp install node npm; do",
+            )
+            val process = ProcessBuilder("/bin/sh", "-c", emptyPathScript).redirectErrorStream(true).start()
+            process.inputStream.use { it.readBytes() }
+            assertEquals(55, process.waitFor())
+            assertEquals(listOf("dpkg:noninteractive:--configure -a"), log.readLines())
+            assertTrue(!File(directory, "opt/.wawlink-omp-install.lock").exists())
+        } finally { directory.deleteRecursively() }
+    }
+
     @Test fun inspectionEnvironmentFailuresNeverSuggestReinstallAndKeepDiagnostics() = runBlocking {
         fixture { base ->
             for (diagnostic in listOf("EACCES: private native addon", "OMP RPC probe timed out after 45 seconds")) {

@@ -196,8 +196,24 @@ esac
 progress "Installing $ID $VERSION_ID prerequisites ($source_mode downloads)"
 case "$ID" in
     ubuntu|debian|kali)
-        wawlink_prepare_apt
-        apt-get install -y --no-install-recommends ca-certificates curl tar gzip coreutils git ripgrep jq xz-utils zstd libatomic1 libstdc++6 python3 build-essential pkg-config nodejs npm
+        export DEBIAN_FRONTEND=noninteractive
+        wawlink_repair_dpkg
+        if [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
+            wawlink_bootstrap_apt_certificates
+        fi
+        # Only pass missing packages so apt does not force upgrades of already-installed
+        # base/essential packages (e.g. gzip, tar, coreutils) unless a dependency requires it.
+        missing=''
+        for pkg in ca-certificates curl tar gzip coreutils git ripgrep jq xz-utils zstd libatomic1 libstdc++6 python3 build-essential pkg-config nodejs npm; do
+            if ! dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -qx 'install ok installed'; then
+                missing="$missing $pkg"
+            fi
+        done
+        if [ -n "$missing" ]; then
+            wawlink_apt_update
+            # shellcheck disable=SC2086
+            apt-get install -y --no-install-recommends $missing
+        fi
         ;;
     alpine)
         # OMP's published .node files target glibc. A musl Bun plus gcompat is

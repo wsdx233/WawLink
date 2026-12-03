@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "prorootVersion": "andClaw-2.3.47",
-  "prorootSource": "376460cc8e76f1652f51493de5180daceecb78c7",
+  "prorootVersion": "andClaw-2.3.77",
+  "prorootSource": "fc9b3bfd85bd6560c22fbf80a9864a5f52262cf3",
   "prorootLicense": {
     "url": "https://raw.githubusercontent.com/coderredlab/proroot/c01039ab017448263a4ddbd9221ecb88e737553c/README.md",
     "sha256": "2828473d074c326fce46bad4269627a133f1e70c808acb940a6cf102aece4236"
@@ -10,27 +10,27 @@
     {
       "sha256": "1c5bc9537a270e8bf8b1c70222813f57b60b828bfb5503ddf8fe37685092de2f",
       "destination": "libproroot-bridge.so",
-      "url": "https://raw.githubusercontent.com/coderredlab/andClaw/376460cc8e76f1652f51493de5180daceecb78c7/app/src/main/jniLibs/arm64-v8a/libproroot-bridge.so"
+      "url": "https://raw.githubusercontent.com/coderredlab/andClaw/fc9b3bfd85bd6560c22fbf80a9864a5f52262cf3/app/src/main/jniLibs/arm64-v8a/libproroot-bridge.so"
     },
     {
       "sha256": "b1e1e103d98572a95554a63dff16b38844ae8734f485030597edea70a5c34334",
       "destination": "libproroot-linker.so",
-      "url": "https://raw.githubusercontent.com/coderredlab/andClaw/376460cc8e76f1652f51493de5180daceecb78c7/app/src/main/jniLibs/arm64-v8a/libproroot-linker.so"
+      "url": "https://raw.githubusercontent.com/coderredlab/andClaw/fc9b3bfd85bd6560c22fbf80a9864a5f52262cf3/app/src/main/jniLibs/arm64-v8a/libproroot-linker.so"
     },
     {
-      "sha256": "eb736c4899ee52be02af5e23f965e49a184c9d8d749d9119f3ba0053ae66935f",
+      "sha256": "4d83276e63fad6765ba5f0754c525c5823538a2106af1352618990b0b4a1c848",
       "destination": "libproroot-runtime.so",
-      "url": "https://raw.githubusercontent.com/coderredlab/andClaw/376460cc8e76f1652f51493de5180daceecb78c7/app/src/main/jniLibs/arm64-v8a/libproroot-runtime.so"
+      "url": "https://raw.githubusercontent.com/coderredlab/andClaw/fc9b3bfd85bd6560c22fbf80a9864a5f52262cf3/app/src/main/jniLibs/arm64-v8a/libproroot-runtime.so"
     },
     {
-      "sha256": "e8b02850a26eec86859f03ec81d186f990f652ddf95ad2e99da9ed9bc5026567",
+      "sha256": "08356d7d14cde23db0f294d3d1ab1e69371fe0162349d6fe0c0209be548b240a",
       "destination": "libproroot-stub-loader.so",
-      "url": "https://raw.githubusercontent.com/coderredlab/andClaw/376460cc8e76f1652f51493de5180daceecb78c7/app/src/main/jniLibs/arm64-v8a/libproroot-stub-loader.so"
+      "url": "https://raw.githubusercontent.com/coderredlab/andClaw/fc9b3bfd85bd6560c22fbf80a9864a5f52262cf3/app/src/main/jniLibs/arm64-v8a/libproroot-stub-loader.so"
     },
     {
-      "sha256": "c676272495e148cca4e50545d95a72b73c46717be9e466c4f500214725c068e7",
+      "sha256": "3261a0dedb75d7bccc90f7a86f451c155d265bcd7bb6a0e0c2333c2616f97bb9",
       "destination": "libproroot.so",
-      "url": "https://raw.githubusercontent.com/coderredlab/andClaw/376460cc8e76f1652f51493de5180daceecb78c7/app/src/main/jniLibs/arm64-v8a/libproroot.so"
+      "url": "https://raw.githubusercontent.com/coderredlab/andClaw/fc9b3bfd85bd6560c22fbf80a9864a5f52262cf3/app/src/main/jniLibs/arm64-v8a/libproroot.so"
     }
   ],
   "termux": [

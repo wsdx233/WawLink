@@ -135,14 +135,14 @@ share an inode and can require additional storage; archive path checks still app
 
 Android native integration
 --------------------------
-The five official Proroot files from coderredlab/andClaw 2.3.47 are unchanged:
+The five official Proroot files from coderredlab/andClaw 2.3.77 are unchanged:
   libproroot.so
   libproroot-runtime.so
   libproroot-bridge.so
   libproroot-linker.so
   libproroot-stub-loader.so
 
-Pinned source: https://github.com/coderredlab/andClaw/tree/376460cc8e76f1652f51493de5180daceecb78c7/app/src/main/jniLibs/arm64-v8a
+Pinned source: https://github.com/coderredlab/andClaw/tree/fc9b3bfd85bd6560c22fbf80a9864a5f52262cf3/app/src/main/jniLibs/arm64-v8a
 The version label identifies this upstream application snapshot, not a standalone
 Proroot release. Each file's URL and SHA-256 are pinned in assets.lock.json.
 License: proprietary, free to use in projects; modified binary redistribution is
