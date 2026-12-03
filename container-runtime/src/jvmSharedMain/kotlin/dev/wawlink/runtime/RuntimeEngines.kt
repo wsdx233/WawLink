@@ -13,6 +13,7 @@ internal fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''
 internal const val OWNERSHIP_SCAN_MARKER = "# WAWLINK_OWNERSHIP_SCAN"
 internal const val ROOTFS_OWNERSHIP_MIGRATION_MARKER = "# WAWLINK_OWNERSHIP_MIGRATION"
 internal const val ROOT_PERMISSION_CHECK_MARKER = "# WAWLINK_ROOT_PERMISSION_CHECK"
+private const val ANDROID_CHROOT_HELPER = "libwawlink_chroot.so"
 
 internal object HostCommands {
     fun run(arguments: List<String>, timeout: Long = 45, maxOutputBytes: Int = 4 * 1024 * 1024): String = run(ProcessBuilder(arguments), timeout, maxOutputBytes)
@@ -299,17 +300,16 @@ internal class RuntimeEngines(
             mountCommand("if mountpoint -q $quoted; then echo '挂载点已被其他程序占用' >&2; exit 1; fi")
             // Record before mount: a failed recursive bind may already have attached part of its tree.
             owned += OwnedMount(target, recursive)
-            mountCommand(command)
             if (recursive) {
-                mountCommand(recursivePrivateCommand(target))
+                mountCommand("$command || exit ${'$'}?\n" + recursivePrivateCommand(target))
             } else {
                 // Old Android tools may lack propagation flags; never suppress the actual bind/remount.
+                mountCommand(command)
                 mountCommand("mount --make-private $quoted" + if (paths.isAndroid) " || true" else "")
             }
             if (readOnlySource != null) {
                 mountCommand("mount -o remount,bind,ro ${shellQuote(readOnlySource.path)} $quoted")
-                val mountpoint = target.canonicalPath.replace("\\", "\\134").replace(" ", "\\040")
-                    .replace("\t", "\\011").replace("\n", "\\012")
+                val mountpoint = mountInfoPath(target.canonicalPath)
                 val info = mountCommand("cat /proc/self/mountinfo")
                 require(info.lineSequence().any { line -> val fields = line.split(' '); fields.size > 5 && fields[4] == mountpoint && "ro" in fields[5].split(',') }) { "内核未确认只读绑定挂载：$target" }
             }
@@ -393,6 +393,12 @@ internal class RuntimeEngines(
 
     fun hasOwnedMounts(id: String): Boolean = !ownedMounts[id]?.mounts.isNullOrEmpty()
 
+    fun reclaimDetachedGuests(config: ContainerConfig) {
+        val root = RootfsAccess.canonicalRoot(config, ::rootCommand)
+        val helper = if (paths.isAndroid) nativeBinary(ANDROID_CHROOT_HELPER) else null
+        rootCommand(ChrootProcessCleanup.script(root, androidHelper = helper))
+    }
+
     private fun sharedStorage(root: File): File {
         val candidate = paths.primaryExternalStorage?.path ?: "/sdcard"
         require(File(candidate).isAbsolute && '\u0000' !in candidate) { "宿主共享存储路径无效" }
@@ -419,10 +425,36 @@ internal class RuntimeEngines(
         }.toList()
     }
 
+    private fun mountInfoPath(path: String): String = path.replace("\\", "\\134").replace(" ", "\\040")
+        .replace("\t", "\\011").replace("\n", "\\012")
+
     private fun recursivePrivateCommand(target: File): String {
         val quoted = shellQuote(target.path)
-        val fallback = if (paths.isAndroid) " || mount -o rprivate none $quoted" else ""
-        return "mount --make-rprivate $quoted$fallback"
+        // Android Toybox's rprivate sets MS_SLAVE, not MS_PRIVATE.
+        val isolate = if (paths.isAndroid) "${shellQuote(nativeBinary(ANDROID_CHROOT_HELPER))} rprivate $quoted"
+        else "mount --make-rprivate $quoted"
+        return """
+            (
+                $isolate || exit ${'$'}?
+                tree=${shellQuote(mountInfoPath(target.path))}
+                info=${'$'}(cat /proc/self/mountinfo) || exit ${'$'}?
+                found=0
+                while IFS=' ' read -r id parent device source point options rest; do
+                    case "${'$'}point" in
+                    "${'$'}tree"|"${'$'}tree"/*)
+                        [ "${'$'}point" != "${'$'}tree" ] || found=1
+                        flags=" ${'$'}rest"
+                        case "${'$'}{flags%% - *}" in
+                            *' shared:'*|*' master:'*|*' propagate_from:'*)
+                                printf '挂载传播隔离未生效：%s\n' "${'$'}point" >&2; exit 1 ;;
+                        esac ;;
+                    esac
+                done <<WAWLINK_MOUNTINFO
+            ${'$'}info
+            WAWLINK_MOUNTINFO
+                [ "${'$'}found" = 1 ] || { printf '隔离后未找到挂载点：%s\n' $quoted >&2; exit 1; }
+            )
+        """.trimIndent()
     }
 
     private fun namespaceCheck(namespace: String): String =
@@ -576,6 +608,7 @@ internal class RuntimeEngines(
         PERMISSION_CHECK("Root权限检查"),
         PROCESS("进程身份或信号", 10),
         MOUNT("挂载"),
+        CHROOT_CLEANUP("回收 chroot 进程"),
         OTHER("其他 Root 操作"),
     }
 
@@ -588,6 +621,7 @@ internal class RuntimeEngines(
             command.startsWith(ROOTFS_OWNERSHIP_MIGRATION_MARKER, first) -> RootCommandStage.OWNERSHIP_MIGRATION
             command.startsWith(ROOT_PERMISSION_CHECK_MARKER, first) -> RootCommandStage.PERMISSION_CHECK
             command.startsWith("# wawlink-root-process", first) -> RootCommandStage.PROCESS
+            command.startsWith(CHROOT_CLEANUP_MARKER, first) -> RootCommandStage.CHROOT_CLEANUP
             command.contains("/proc/self/mountinfo") || command.contains("/proc/self/ns/mnt") || command.contains("mountpoint") || command.contains("mount ") || command.contains("umount ") -> RootCommandStage.MOUNT
             else -> RootCommandStage.OTHER
         }

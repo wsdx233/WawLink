@@ -11,7 +11,7 @@ import kotlin.test.assertTrue
 class ChrootProcessCleanupTest {
     private class Fixture : AutoCloseable {
         val directory = Files.createTempDirectory("wawlink-process-cleanup-").toFile()
-        val root = File(directory, "guest ' space \\ root").apply { mkdir() }
+        val root = File(directory, "guest [*?] ' space \\ root").apply { mkdir() }
         val proc = File(directory, "proc").apply { mkdir() }
         val signals = File(directory, "signals")
         val sleeps = File(directory, "sleeps")
@@ -52,6 +52,7 @@ class ChrootProcessCleanupTest {
             f.put(12, File(f.root, "nested root").apply { mkdir() })
             f.put(13, File("/"))
             f.put(14, File(f.root.path + "-neighbor"))
+            f.put(15, File(f.root.path.replace("[*?]", "*")))
             File(f.proc, "13/fd").mkdir()
             Files.createSymbolicLink(File(f.proc, "13/fd/0").toPath(), File("/dev/null").toPath())
             val result = f.output(f.run())
@@ -152,6 +153,15 @@ class ChrootProcessCleanupTest {
             assertTrue(result.second.contains(if (denyRoot) "root" else "stat"))
             assertTrue(f.signaled().isEmpty(), "A matched root does not waive subsequent identity/root checks")
             assertFalse(File(f.directory, "killed").exists())
+        }
+    }
+
+    @Test fun incompleteDiscoveryDoesNotAuthorizeSignals() {
+        Fixture().use { f ->
+            f.put(11)
+            val result = f.output(f.run("find() { printf './11/root\\n'; return 1; }"))
+            assertTrue(result.first != 0, result.second)
+            assertTrue(f.signaled().isEmpty(), "Incomplete snapshots must never be acted on")
         }
     }
 

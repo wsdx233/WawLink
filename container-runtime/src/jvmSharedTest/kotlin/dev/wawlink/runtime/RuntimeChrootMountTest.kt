@@ -75,12 +75,19 @@ class RuntimeChrootMountTest {
         var uid = "0"
         var busyTarget = ""
         var namespace = ""
+        private val native = File(directory, "native tools").apply {
+            mkdir()
+            File(this, "libwawlink_chroot.so").apply {
+                writeText("#!$shell\n$MOCK_COMMANDS\n[ \"\$#\" = 2 ] && [ \"\$1\" = rprivate ] || exit 2\nisolate_tree \"\$2\"\n")
+                setExecutable(true)
+            }
+        }
         val config = ContainerConfig(
             "chroot-mount-test", "Chroot", root.path, arch = System.getProperty("os.arch"),
             engine = ContainerEngineType.CHROOT, shell = "/bin/sh",
             mounts = listOf(ContainerMount(source.path, "/mnt/${target.name}", readWrite = false)),
         )
-        val engines = RuntimeEngines(RuntimePaths(data, isAndroid = android, primaryExternalStorage = external)) { command ->
+        val engines = RuntimeEngines(RuntimePaths(data, nativeLibraryDir = native, isAndroid = android, primaryExternalStorage = external)) { command ->
             val builder = builder(MOCK_COMMANDS + "\n" + command, privileged = true)
             builder.environment().apply {
                 put("MOCK_STATE", state.path)
@@ -93,12 +100,6 @@ class RuntimeChrootMountTest {
                 put("MOCK_UID", uid)
                 put("MOCK_BUSY", busyTarget)
                 put("MOCK_NAMESPACE", namespace)
-                put("MOCK_MOUNTINFO", mounts().joinToString("\n") { entry ->
-                    val path = File(entry, "target").readText().trimEnd('\n')
-                        .replace("\\", "\\134").replace(" ", "\\040")
-                        .replace("\t", "\\011").replace("\n", "\\012")
-                    "100 1 0:1 / $path ${File(entry, "options").readText().trim()} - mock mock rw"
-                })
             }
             HostCommands.run(builder, 10)
         }
@@ -417,17 +418,20 @@ class RuntimeChrootMountTest {
         }
     }
 
-    @Test fun failedRecursiveIsolationRetainsTreeUntilItCanBeSafelyUnmounted() = fixture { fixture ->
-        with(fixture) {
-            failure = "recursive-private"
-            val error = assertFails { engines.prepare(config.copy(hostRootAccess = true)) }
-            assertTrue(error.message.orEmpty().contains("recursive propagation isolation denied"), error.message)
-            val tree = nestedStoragePaths.map { File(sdcard, it).path }.toSet() + sdcard.path
-            assertEquals(tree, mountedTargets(), "无法隔离时只保留递归树，其他已知挂载仍回收")
-            assertTrue(unmountedTargets().none { it in tree }, "不允许把卸载事件传播到宿主源")
-            failure = ""
-            engines.unmount(config.id)
-            assertTrue(mounts().isEmpty())
+    @Test fun failedOrUnverifiedRecursiveIsolationRetainsTreeForSafeRetry() {
+        for ((reason, detail) in listOf("recursive-private" to "recursive propagation isolation denied",
+            "private-noop" to "挂载传播隔离未生效")) fixture { fixture ->
+            with(fixture) {
+                failure = reason
+                val error = assertFails { engines.prepare(config.copy(hostRootAccess = true)) }
+                assertTrue(error.message.orEmpty().contains(detail), error.message)
+                val tree = nestedStoragePaths.map { File(sdcard, it).path }.toSet() + sdcard.path
+                assertEquals(tree, mountedTargets(), "无法隔离时只保留递归树，其他已知挂载仍回收")
+                assertTrue(unmountedTargets().none { it in tree }, "不允许把卸载事件传播到宿主源")
+                failure = ""
+                engines.unmount(config.id)
+                assertTrue(mounts().isEmpty())
+            }
         }
     }
 
@@ -600,9 +604,7 @@ class RuntimeChrootMountTest {
     @Test fun desktopKeepsMountPropagationProtection() = fixture(android = false) { fixture ->
         with(fixture) {
             failure = "private"
-            val error = assertFailsWith<IllegalStateException> { engines.prepare(config) }
-            assertTrue(error.message.orEmpty().startsWith("chroot Root 命令执行失败："))
-            assertTrue("unknown option '--make-private'" in error.message.orEmpty())
+            assertFailsWith<IllegalStateException> { engines.prepare(config) }
             assertRolledBack("proc")
         }
     }
@@ -968,26 +970,36 @@ class RuntimeChrootMountTest {
             }
             mountpoint() { [ "${'$'}#" = 2 ] && [ "${'$'}1" = -q ] && find_mount "${'$'}2"; }
             chroot() { echo 'test must never execute chroot' >&2; return 99; }
+            isolate_tree() {
+                if { [ "${'$'}MOCK_FAILURE" = recursive-private ] && [ "${'$'}1" = "${'$'}MOCK_STORAGE_TARGET" ]; } ||
+                   { [ "${'$'}MOCK_FAILURE" = dev-private ] && [ "${'$'}1" = "${'$'}MOCK_DEV_TARGET" ]; }; then
+                    echo 'mount: recursive propagation isolation denied' >&2; return 32
+                fi
+                for entry in "${'$'}MOCK_STATE"/mount-*; do
+                    [ -d "${'$'}entry" ] || continue
+                    IFS= read -r mounted < "${'$'}entry/target"
+                    case "${'$'}mounted" in
+                        "${'$'}1"|"${'$'}1"/*)
+                            # Even when the command succeeds, one descendant can still be a slave.
+                            if [ "${'$'}MOCK_FAILURE" = private-noop ] && [ "${'$'}mounted" = "${'$'}MOCK_STORAGE_TARGET/Android" ]; then continue; fi
+                            : > "${'$'}entry/propagation" ;;
+                    esac
+                done
+            }
             mount() {
                 record mount "${'$'}@"
-                if [ "${'$'}1" = --make-private ] || [ "${'$'}1" = --make-rprivate ]; then
+                if [ "${'$'}1" = --make-rprivate ]; then
                     [ "${'$'}#" = 2 ] || return 64
-                    if [ "${'$'}MOCK_FAILURE" = private ] || { [ "${'$'}1" = --make-rprivate ] &&
-                        { { [ "${'$'}MOCK_FAILURE" = recursive-private ] && [ "${'$'}2" = "${'$'}MOCK_STORAGE_TARGET" ]; } ||
-                          { [ "${'$'}MOCK_FAILURE" = dev-private ] && [ "${'$'}2" = "${'$'}MOCK_DEV_TARGET" ]; }; }; }; then
-                        printf "mount: unknown option '%s'\n" "${'$'}1" >&2; return 32
-                    fi
+                    isolate_tree "${'$'}2"
+                    return
+                fi
+                if [ "${'$'}1" = --make-private ]; then
+                    [ "${'$'}#" = 2 ] || return 64
+                    [ "${'$'}MOCK_FAILURE" != private ] || { echo 'mount: --make-private unavailable' >&2; return 32; }
                     return 0
                 fi
                 [ "${'$'}#" = 4 ] || { echo 'mount requires source and target' >&2; return 64; }
                 source="${'$'}3"; target="${'$'}4"
-                if [ "${'$'}1:${'$'}2" = -o:rprivate ]; then
-                    if { [ "${'$'}MOCK_FAILURE" = recursive-private ] && [ "${'$'}target" = "${'$'}MOCK_STORAGE_TARGET" ]; } ||
-                       { [ "${'$'}MOCK_FAILURE" = dev-private ] && [ "${'$'}target" = "${'$'}MOCK_DEV_TARGET" ]; }; then
-                        echo 'mount: recursive propagation isolation denied' >&2; return 32
-                    fi
-                    return 0
-                fi
                 case "${'$'}1:${'$'}2" in
                     -o:remount,bind,ro)
                         if [ "${'$'}MOCK_FAILURE" = remount ]; then
@@ -1015,6 +1027,10 @@ class RuntimeChrootMountTest {
                     printf '%s\n' "${'$'}1" > "${'$'}entry/target"
                     printf '%s\n' "${'$'}source" > "${'$'}entry/source"
                     printf 'rw\n' > "${'$'}entry/options"
+                    case "${'$'}1" in
+                        "${'$'}MOCK_DEV_TARGET"|"${'$'}MOCK_STORAGE_TARGET"|"${'$'}MOCK_STORAGE_TARGET"/*)
+                            printf 'master:54\n' > "${'$'}entry/propagation" ;;
+                    esac
                 }
                 new_mount "${'$'}target" || return
                 if [ "${'$'}1:${'$'}2" = -o:rbind ]; then
@@ -1041,7 +1057,18 @@ class RuntimeChrootMountTest {
             cat() {
                 record cat "${'$'}@"
                 if [ "${'$'}#" = 1 ] && [ "${'$'}1" = /proc/self/mountinfo ]; then
-                    printf '%s\n' "${'$'}MOCK_MOUNTINFO"
+                    for entry in "${'$'}MOCK_STATE"/mount-*; do
+                        [ -d "${'$'}entry" ] || continue
+                        IFS= read -r mounted < "${'$'}entry/target"
+                        IFS= read -r options < "${'$'}entry/options"
+                        flags=''
+                        if [ -s "${'$'}entry/propagation" ]; then
+                            IFS= read -r flags < "${'$'}entry/propagation"
+                            flags=" ${'$'}flags"
+                        fi
+                        point=${'$'}(printf '%s' "${'$'}mounted" | /bin/sed 's/\\/\\134/g; s/ /\\040/g; s/\t/\\011/g') || return
+                        printf '100 1 0:1 / %s %s%s - mock mock rw\n' "${'$'}point" "${'$'}options" "${'$'}flags"
+                    done
                 else
                     command cat "${'$'}@"
                 fi

@@ -37,10 +37,36 @@ kotlin {
 android {
     namespace = "dev.wawlink.runtime"
     compileSdk = 35
+    ndkVersion = "27.0.12077973"
     defaultConfig { minSdk = 26; ndk { abiFilters += "arm64-v8a" } }
     sourceSets["main"].resources.srcDir("src/jvmSharedMain/resources")
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+}
+
+abstract class BuildChrootHelper : Exec() {
+    @get:OutputDirectory abstract val libraryDirectory: DirectoryProperty
+}
+
+// Package a PIE executable under lib/ so Android extracts it alongside the existing engine binaries.
+val ndkCompiler = androidComponents.sdkComponents.ndkDirectory.map { ndk ->
+    val binary = if (System.getProperty("os.name").startsWith("Windows")) "clang.exe" else "clang"
+    ndk.dir("toolchains/llvm/prebuilt").asFile.listFiles().orEmpty()
+        .asSequence().map { it.resolve("bin/$binary") }.single { it.isFile }
+}
+androidComponents.onVariants { variant ->
+    val helper = tasks.register<BuildChrootHelper>("build${variant.name.replaceFirstChar(Char::uppercaseChar)}ChrootHelper") {
+        val source = layout.projectDirectory.file("src/androidMain/c/chroot-helper.c")
+        inputs.file(source)
+        inputs.file(ndkCompiler)
+        doFirst {
+            val output = libraryDirectory.get().file("arm64-v8a/libwawlink_chroot.so").asFile
+            output.parentFile.mkdirs()
+            commandLine(ndkCompiler.get(), "--target=aarch64-linux-android26", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                "-Os", "-fPIE", "-pie", "-Wl,-z,max-page-size=16384", source.asFile, "-o", output)
+        }
+    }
+    checkNotNull(variant.sources.jniLibs).addGeneratedSourceDirectory(helper, BuildChrootHelper::libraryDirectory)
 }

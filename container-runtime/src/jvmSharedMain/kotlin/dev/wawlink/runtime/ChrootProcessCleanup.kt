@@ -2,20 +2,36 @@ package dev.wawlink.runtime
 
 import java.io.File
 
-/** Stop-time safety net for double-forked/reparented guests. Never inspects shared device FDs.
- * Full /proc scans happen only between bounded signal/wait phases, not in the runtime poller.
- */
+internal const val CHROOT_CLEANUP_MARKER = "# wawlink-chroot-process-cleanup"
+
+/** Stop-time safety net for double-forked/reparented guests. Probe only /proc/PID/root in bulk. */
 internal object ChrootProcessCleanup {
-    fun script(root: File, procRoot: File = File("/proc"), termPolls: Int = 30, killPolls: Int = 20): String {
+    fun script(root: File, procRoot: File = File("/proc"), termPolls: Int = 30, killPolls: Int = 20, androidHelper: String? = null): String {
         require(root.isAbsolute && root.path != "/" && '\u0000' !in root.path)
         require(procRoot.isAbsolute && '\u0000' !in procRoot.path)
         require(termPolls in 1..100 && killPolls in 1..100)
+        val rootPath = root.path.trimEnd('/')
+        val discover = if (androidHelper != null) {
+            "${shellQuote(androidHelper)} scan \"\$root\" \"\$proc\""
+        } else {
+            val pattern = buildString(rootPath.length) {
+                for (char in rootPath) {
+                    if (char in "\\[*?") append('\\')
+                    append(char)
+                }
+            }
+            """
+                cd "${'$'}proc" || exit 2
+                set +f
+                find ./[0-9]*/root ./self/root -maxdepth 0 \( -path ./self/root -o -lname ${shellQuote(pattern)} -o -lname ${shellQuote("$pattern/*")} \) -print 2>/dev/null
+            """.trimIndent()
+        }
         return """
-            # wawlink-chroot-process-cleanup
+            $CHROOT_CLEANUP_MARKER
             set -eu
             set -f
             export LC_ALL=C
-            root=${shellQuote(root.path.trimEnd('/'))}
+            root=${shellQuote(rootPath)}
             proc=${shellQuote(procRoot.path)}
             fail() { printf '%s\n' "无法安全回收 chroot 进程：${'$'}*" >&2; exit 1; }
             [ -r "${'$'}proc/self/stat" ] && [ -r "${'$'}proc" ] && [ -x "${'$'}proc" ] || fail 'Root /proc 不可读取'
@@ -48,21 +64,20 @@ internal object ChrootProcessCleanup {
             }
             scan() {
                 candidates=''
-                set +f
-                for entry in "${'$'}proc"/[0-9]*; do
-                    set -f
-                    [ -d "${'$'}entry" ] || continue
-                    pid=${'$'}{entry##*/}
-                    case "${'$'}pid" in *[!0-9]*|'') continue ;; esac
-                    # Unknown/inaccessible host roots never authorize a signal. Once a
-                    # root matches, identity and root read failures are real stop failures.
-                    read_root || continue
+                last=''
+                # Desktop find can exit 1 for a vanished PID. A trailing self/root proves it finished.
+                rows=${'$'}($discover) || [ "${'$'}?" = 1 ] || fail '批量扫描 /proc 失败'
+                for entry in ${'$'}rows; do
+                    last=${'$'}entry
+                    pid=${'$'}{entry#./}; pid=${'$'}{pid%/root}
+                    case "${'$'}pid" in *[!0-9]*|0*|'') continue ;; esac
+                    # Only root matches need PID/starttime checks; never signal from the scan alone.
                     read_stat || continue
                     identity="${'$'}pid:${'$'}start"
                     matches || continue
                     candidates="${'$'}candidates ${'$'}pid:${'$'}start"
                 done
-                set -f
+                [ "${'$'}last" = ./self/root ] || fail '批量扫描 /proc 未完成'
             }
             matches() {
                 pid=${'$'}{identity%%:*}
@@ -79,7 +94,7 @@ internal object ChrootProcessCleanup {
             signal_all() {
                 for identity in ${'$'}candidates; do
                     matches || continue
-                    if msg=${'$'}(kill -"${'$'}signal" "${'$'}pid" 2>&1); then :; else
+                    if ! msg=${'$'}(kill -"${'$'}signal" "${'$'}pid" 2>&1); then
                         case "${'$'}msg" in
                             *'No such process'*) continue ;;
                             *'Operation not permitted'*) errno='EPERM(1)' ;;
@@ -88,7 +103,7 @@ internal object ChrootProcessCleanup {
                             *) errno='unavailable' ;;
                         esac
                         fail "PID ${'$'}pid signal=${'$'}signal errno=${'$'}errno"
-                    }
+                    fi
                 done
             }
             wait_all() {

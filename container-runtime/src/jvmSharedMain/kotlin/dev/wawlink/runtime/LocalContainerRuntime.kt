@@ -399,8 +399,7 @@ class LocalContainerRuntime internal constructor(
         owned.filterNot { it in remaining }.forEach { packageTerminalLeases.remove(it)?.unlock() }
         cleanupFailure?.let { throw it }
         if (root && (owned.isNotEmpty() || keepers.containsKey(id) || engines.hasOwnedMounts(id))) {
-            val canonicalRoot = RootfsAccess.canonicalRoot(config(id), engines::rootCommand)
-            engines.rootCommand(ChrootProcessCleanup.script(canonicalRoot))
+            engines.reclaimDetachedGuests(config(id))
         }
         check(remaining.isEmpty()) { "容器仍有已跟踪进程未退出，已保留挂载以保护文件系统" }
         try { engines.unmount(id); errors.remove(id) }
