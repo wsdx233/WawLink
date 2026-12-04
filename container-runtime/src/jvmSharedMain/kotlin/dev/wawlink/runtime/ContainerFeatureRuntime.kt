@@ -272,13 +272,11 @@ internal suspend fun readFeatureMemoryBytes(runtime: ContainerRuntime, container
 internal fun featureRemovalMountGuard(directory: String): String = """
     set -eu
     [ -r /proc/self/mountinfo ] || { echo '无法检查系统挂载，尚未卸载' >&2; exit 1; }
-    target=${shellQuote(directory)}
+    encoded=${shellQuote(mountInfoPath(directory))}
     while IFS=' ' read -r mount_id parent_id device mount_root mount_path rest; do
-        decoded=${'$'}(printf '%b_' "${'$'}mount_path")
-        decoded=${'$'}{decoded%_}
-        [ "${'$'}decoded" = / ] && continue
-        case "${'$'}target/" in "${'$'}decoded/"*) echo '不能卸载挂载及其子目录中的功能' >&2; exit 1;; esac
-        case "${'$'}decoded/" in "${'$'}target/"*) echo '功能目录包含系统挂载，尚未卸载' >&2; exit 1;; esac
+        [ "${'$'}mount_path" = / ] && continue
+        case "${'$'}encoded/" in "${'$'}mount_path/"*) echo '不能卸载挂载及其子目录中的功能' >&2; exit 1;; esac
+        case "${'$'}mount_path/" in "${'$'}encoded/"*) echo '功能目录包含系统挂载，尚未卸载' >&2; exit 1;; esac
     done < /proc/self/mountinfo
 """.trimIndent()
 

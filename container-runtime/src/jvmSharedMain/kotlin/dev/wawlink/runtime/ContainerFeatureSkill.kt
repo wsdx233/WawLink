@@ -196,15 +196,9 @@ internal fun featureSkillInstallScript(content: String): String {
         stage=${'$'}(mktemp -d "${'$'}dir/.wawlink-skill.XXXXXX")
         trap 'rm -f -- "${'$'}stage/content" "${'$'}stage/record"; rmdir -- "${'$'}stage"' 0
         printf '%s' ${shellQuote(Base64.getEncoder().encodeToString(bytes))} | base64 -d > "${'$'}stage/content"
-        # Change only the new inode: a hardlinked installed file must not change its aliases.
-        [ ! -L "${'$'}stage/content" ] && [ -f "${'$'}stage/content" ] && [ "${'$'}(stat -c %h -- "${'$'}stage/content")" = 1 ] || exit 0
         if [ -n "${'$'}digest" ]; then
-            [ ! -L "${'$'}file" ] && [ -f "${'$'}file" ] || exit 0
-            latest=${'$'}(sha256sum -- "${'$'}file"); [ "${'$'}{latest%% *}" = "${'$'}digest" ] || exit 0
             mode=${'$'}(stat -c %a -- "${'$'}file")
             chmod -- "${'$'}mode" "${'$'}stage/content"
-        else
-            [ ! -e "${'$'}file" ] && [ ! -L "${'$'}file" ] || exit 0
         fi
         chmod u+rw -- "${'$'}stage/content"
         [ ! -L "${'$'}record" ] || exit 0
@@ -216,8 +210,6 @@ internal fun featureSkillInstallScript(content: String): String {
         mv -fT -- "${'$'}stage/record" "${'$'}record"
         if [ "${'$'}digest" != "${'$'}target" ] || [ "${'$'}repair_mode" = 1 ]; then
             if [ -n "${'$'}digest" ]; then
-                [ ! -L "${'$'}file" ] && [ -f "${'$'}file" ] || exit 0
-                latest=${'$'}(sha256sum -- "${'$'}file"); [ "${'$'}{latest%% *}" = "${'$'}digest" ] || exit 0
                 mv -fT -- "${'$'}stage/content" "${'$'}file"
             else
                 mv -nT -- "${'$'}stage/content" "${'$'}file"

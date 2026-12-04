@@ -12,7 +12,7 @@ import java.nio.file.attribute.BasicFileAttributes
 
 /** Access follows the physical tree, not just a possibly uncommitted engine selection. */
 internal object RootfsAccess {
-    private val reservedRoots = setOf("/", "/home", "/root", "/usr", "/etc", "/var", "/tmp", "/dev", "/proc", "/sys", "/data", "/data/data", "/data/user", "/data/user/0")
+    internal val reservedRoots = setOf("/", "/home", "/root", "/usr", "/etc", "/var", "/tmp", "/dev", "/proc", "/sys", "/data", "/data/data", "/data/user", "/data/user/0")
 
     fun requiresRoot(config: ContainerConfig): Boolean {
         val root = File(config.rootfsPath)
@@ -50,18 +50,28 @@ internal object RootfsAccess {
     }
 
     fun validateRoot(config: ContainerConfig, rootCommand: (String) -> String): File {
-        val root = canonicalRoot(config, rootCommand)
+        val requested = File(config.rootfsPath)
+        require(requested.isAbsolute && '\u0000' !in requested.path) { "rootfs 必须是绝对目录路径" }
+        val lexical = requested.absoluteFile.normalize()
+        require(lexical.path !in reservedRoots) { "拒绝将宿主系统目录作为 rootfs" }
         if (requiresRoot(config)) {
-            validatePrivilegedStructure(root, rootCommand)
-        } else try {
+            return privilegedValidatedRoot(lexical, rootCommand).also {
+                require(it.isAbsolute && it.path !in reservedRoots) { "拒绝将宿主系统目录作为 rootfs" }
+            }
+        }
+        return try {
+            val root = localRoot(lexical)
+            require(root.isAbsolute && root.path !in reservedRoots) { "拒绝将宿主系统目录作为 rootfs" }
             validateLocalEntry(root.toPath(), "etc", directory = true)
             validateLocalEntry(root.toPath(), "bin/sh", directory = false)
+            root
         } catch (_: AccessDeniedException) {
-            validatePrivilegedStructure(root, rootCommand)
+            privilegedValidatedRoot(lexical, rootCommand).also {
+                require(it.isAbsolute && it.path !in reservedRoots) { "拒绝将宿主系统目录作为 rootfs" }
+            }
         } catch (failure: FileSystemException) {
-            throw filesystemFailure(failure.file ?: root.path, failure)
+            throw filesystemFailure(failure.file ?: lexical.path, failure)
         }
-        return root
     }
 
     private fun localRoot(root: File): File {
@@ -94,11 +104,15 @@ internal object RootfsAccess {
         return File(path)
     }
 
-    private fun validatePrivilegedStructure(root: File, rootCommand: (String) -> String) {
-        rootCommand("""
+    private fun privilegedValidatedRoot(root: File, rootCommand: (String) -> String): File {
+        val output = rootCommand("""
             set -eu
             $ROOT_ID_CHECK
             root=${shellQuote(root.path)}
+            if mode=${'$'}(stat -c '%f' -- "${'$'}root" 2>&1); then :
+            else printf 'rootfs 根目录校验失败：%s\n' "${'$'}mode" >&2; exit 1; fi
+            case "${'$'}mode" in 4*) ;; *) echo 'rootfs 必须是实际目录，不能是符号链接' >&2; exit 1;; esac
+            root=${'$'}(readlink -f -- "${'$'}root")
             check_entry() {
                 name=${'$'}1; expected=${'$'}2
                 if mode=${'$'}(stat -L -c '%f' -- "${'$'}root/${'$'}name" 2>&1); then :
@@ -110,7 +124,11 @@ internal object RootfsAccess {
             }
             check_entry etc 4
             check_entry bin/sh 8
+            printf '%s\n' "${'$'}root"
         """.trimIndent())
+        val path = output.removeSuffix("\n")
+        require(path.startsWith('/') && '\u0000' !in path) { "Root 返回了无效的 Rootfs 路径" }
+        return File(path)
     }
 
     private fun filesystemFailure(path: String, failure: FileSystemException): IllegalArgumentException {

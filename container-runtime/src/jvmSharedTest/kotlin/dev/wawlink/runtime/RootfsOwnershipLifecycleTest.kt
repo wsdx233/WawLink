@@ -198,6 +198,9 @@ class RootfsOwnershipLifecycleTest {
             assertFails { f.runtime.update(deferred, migrateOwnership = true) }
             val journal = RootfsOwnership.load(root)!!
             assertTrue(journal.pending != null)
+            assertTrue(f.runtime.containers.value.single().ownershipMigrationPending)
+            assertEquals(ContainerEngineType.PROOT, f.runtime.containers.value.single().ownershipMigrationFrom)
+            assertEquals(ContainerEngineType.CHROOT, f.runtime.containers.value.single().ownershipMigrationTarget)
             assertTrue(f.runtime.containers.value.single().config.ownershipMigrationDeferred)
             val before = f.runtime.containers.value.single()
             assertFails { f.runtime.update(deferred.copy(engine = ContainerEngineType.PROOT), migrateOwnership = false) }
@@ -205,7 +208,14 @@ class RootfsOwnershipLifecycleTest {
             assertEquals(before.stopGeneration, f.runtime.containers.value.single().stopGeneration)
             assertEquals(journal, RootfsOwnership.load(root))
             assertFails { f.runtime.start(config.id) }
+            // Rollback to original engine works even if a file was added during interruption.
+            f.put(root, "tmp/during-interruption")
             f.failMutation = false
+            f.runtime.update(deferred.copy(engine = ContainerEngineType.PROOT), migrateOwnership = true)
+            assertEquals(null, RootfsOwnership.load(root)!!.pending)
+            assertFalse(f.runtime.containers.value.single().ownershipMigrationPending)
+            assertEquals(ContainerEngineType.PROOT, f.runtime.containers.value.single().config.engine)
+            // Forward conversion also resumes cleanly.
             f.runtime.update(deferred, migrateOwnership = true)
             assertEquals(null, RootfsOwnership.load(root)!!.pending)
             assertFalse(f.runtime.containers.value.single().config.ownershipMigrationDeferred)

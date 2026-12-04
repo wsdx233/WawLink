@@ -305,7 +305,11 @@ internal fun EngineOwnershipConversionDialog(
         if (configurationBusy() || pendingEngine != null) return
         val latest = app.runtime.containers.value.firstOrNull { it.config.id == c.id }?.config ?: return
         if (latest.engine != c.engine) return
-        if (target == latest.engine && !latest.ownershipMigrationDeferred) return
+        if (target == latest.engine && !latest.ownershipMigrationDeferred && !info.ownershipMigrationPending) return
+        if (info.ownershipMigrationPending) {
+            update(latest.copy(engine = target), migrateOwnership = true)
+            return
+        }
         if (target == latest.engine || (target == ContainerEngineType.CHROOT) != (latest.engine == ContainerEngineType.CHROOT)) {
             pendingEngine = target
         } else update(latest.copy(engine = target))
@@ -363,7 +367,24 @@ internal fun EngineOwnershipConversionDialog(
             }
             SectionLabel("运行引擎", "deployed_code")
             DetailSegments(ContainerEngineType.entries, c.engine, { it.name.lowercase() }, { selectEngine(it) }, enabled = { engineEnabled && pendingEngine == null && (app.isAndroid || it != ContainerEngineType.PROROOT) })
-            if (c.ownershipMigrationDeferred) TextButton({ selectEngine(c.engine) }, enabled = engineEnabled && pendingEngine == null) { Text("权限转换已暂缓 · 开始转换") }
+            if (info.ownershipMigrationPending) {
+                val resumeTarget = info.ownershipMigrationTarget ?: c.engine
+                val rollbackSource = info.ownershipMigrationFrom ?: c.engine
+                Column(Modifier.fillMaxWidth().padding(vertical = 8.dp).background(MaterialTheme.colorScheme.errorContainer, RoundedCornerShape(18.dp)).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("上次引擎权限转换中断，可继续转换或切回原引擎。", color = MaterialTheme.colorScheme.onErrorContainer, fontSize = 15.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton({ update(c.copy(engine = resumeTarget), migrateOwnership = true) }, enabled = engineEnabled && pendingEngine == null) {
+                            Text("继续转换（${resumeTarget.name.lowercase()}）")
+                        }
+                        if (rollbackSource != resumeTarget) {
+                            TextButton({ update(c.copy(engine = rollbackSource), migrateOwnership = true) }, enabled = engineEnabled && pendingEngine == null) {
+                                Text("切回原引擎（${rollbackSource.name.lowercase()}）")
+                            }
+                        }
+                    }
+                }
+            }
+            if (c.ownershipMigrationDeferred && !info.ownershipMigrationPending) TextButton({ selectEngine(c.engine) }, enabled = engineEnabled && pendingEngine == null) { Text("权限转换已暂缓 · 开始转换") }
             Text("切换引擎或配置会停止相关进程并应用新配置。chroot 需要 Root 权限。${if (!app.isAndroid) "proroot 仅支持 Android。" else "proroot 支持 root 与普通用户。"}", fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 8.dp))
             if (c.engine == ContainerEngineType.CHROOT) {
                 DetailRow("宿主机 Root 访问", "挂载 /sdcard 并提供 host-exec；需以 Root 登录", "admin_panel_settings") {

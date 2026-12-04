@@ -426,37 +426,21 @@ private suspend fun RulesCreateContextFile(runtime: ContainerRuntime, config: Co
     val script = """
         set -eu
         directory=${'$'}1; target=${'$'}directory/${'$'}2; temporary=${'$'}directory/${'$'}3; expected_size=${'$'}4
-        created=0; identity=
         fail() { printf '%s\n' "${'$'}*" >&2; exit 1; }
         checked_dir() {
             [ "${'$'}1" = / ] && return 0
             [ -z "${'$'}1" ] && return 0
             checked_dir "${'$'}{1%/*}" && [ ! -L "${'$'}1" ] && [ -d "${'$'}1" ] && [ -x "${'$'}1" ]
         }
-        cleanup() {
-            if [ "${'$'}created" = 1 ] && checked_dir "${'$'}directory" && [ -f "${'$'}temporary" ] && [ ! -L "${'$'}temporary" ] &&
-                [ "${'$'}(stat -c '%d:%i' -- "${'$'}temporary" 2>/dev/null || true)" = "${'$'}identity" ]; then
-                rm -f -- "${'$'}temporary" || :
-            fi
-        }
-        trap cleanup EXIT
+        trap 'rm -f -- "${'$'}temporary" 2>/dev/null || :' EXIT
         trap 'exit 1' HUP INT TERM
         checked_dir "${'$'}directory" || fail '上下文目录包含符号链接、非目录或不可访问目录'
         [ ! -e "${'$'}target" ] && [ ! -L "${'$'}target" ] || fail '文件已存在，请保留草稿并重新打开'
         umask 077
-        set -C
-        exec 3> "${'$'}temporary"
-        set +C
-        created=1
-        identity=${'$'}(stat -c '%d:%i' -- "${'$'}temporary")
-        cat >&3
-        exec 3>&-
-        checked_dir "${'$'}directory" || fail '上下文目录已改变，尚未保存'
-        [ -f "${'$'}temporary" ] && [ ! -L "${'$'}temporary" ] &&
-            [ "${'$'}(stat -c '%d:%i' -- "${'$'}temporary")" = "${'$'}identity" ] || fail '暂存文件已改变，尚未保存'
+        (set -C; cat > "${'$'}temporary")
         [ "${'$'}(stat -c %s -- "${'$'}temporary")" = "${'$'}expected_size" ] || fail '文本写入不完整，尚未保存'
         [ ! -e "${'$'}target" ] && [ ! -L "${'$'}target" ] || fail '文件已存在，请保留草稿并重新打开'
-        ln -T -- "${'$'}temporary" "${'$'}target" || fail '无法安全创建文件；未覆盖已有条目'
+        mv -- "${'$'}temporary" "${'$'}target" || fail '无法安全创建文件；未覆盖已有条目'
     """.trimIndent()
     val process = runtime.openProcess(config.id, listOf("/bin/sh", "-c", script, "wawlink-context", directory, name, temporary, bytes.size.toString()), "/")
     try {

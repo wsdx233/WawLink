@@ -1,5 +1,6 @@
 package dev.wawlink.runtime
 
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.file.Path
@@ -29,12 +30,15 @@ internal class ContainerMetadataStore(private val engines: RuntimeEngines) {
         val snapshot get() = ContainerMetadataSnapshot(value, revision)
     }
 
-    fun read(config: ContainerConfig): ContainerMetadataSnapshot = document(config, location(config)).snapshot
+    fun read(config: ContainerConfig, validatedRoot: File? = null): ContainerMetadataSnapshot {
+        val (root, file) = location(config, validatedRoot)
+        return document(config, root, file).snapshot
+    }
 
     fun save(config: ContainerConfig, metadata: ContainerMetadata, expectedRevision: String?): ContainerMetadataSnapshot {
         validate(metadata, editing = true)
-        val file = location(config)
-        val previous = document(config, file)
+        val (root, file) = location(config)
+        val previous = document(config, root, file)
         check(previous.revision == expectedRevision) { CONFLICT }
         val fields = previous.fields.toMutableMap().apply {
             put("title", JsonPrimitive(metadata.title))
@@ -44,21 +48,22 @@ internal class ContainerMetadataStore(private val engines: RuntimeEngines) {
         }
         val content = json.encodeToString(JsonObject(fields)).toByteArray(Charsets.UTF_8)
         require(content.size <= MAX_DOCUMENT_BYTES) { "容器信息文件过大" }
-        RootfsHostFiles(config, engines::rootCommand).write(file.toFile(), content, expectedRevision)
+        RootfsHostFiles(config, root, engines::rootCommand).write(file.toFile(), content, expectedRevision)
         return ContainerMetadataSnapshot(metadata, revision(content))
     }
 
-    private fun location(config: ContainerConfig): Path {
-        val root = engines.validateRoot(config).toPath()
+    private fun location(config: ContainerConfig, validatedRoot: File? = null): Pair<File, Path> {
+        val root = validatedRoot ?: engines.validateRoot(config)
+        val rootPath = root.toPath()
         val homeName = engines.home(config)
         require(homeName != "/") { "容器 HOME 越界" }
-        val home = root.resolve(homeName.trimStart('/')).normalize()
-        require(home.startsWith(root) && home != root) { "容器 HOME 越界" }
-        return home.resolve(".wawlink/container.json")
+        val home = rootPath.resolve(homeName.trimStart('/')).normalize()
+        require(home.startsWith(rootPath) && home != rootPath) { "容器 HOME 越界" }
+        return root to home.resolve(".wawlink/container.json")
     }
 
-    private fun document(config: ContainerConfig, file: Path): Document {
-        val bytes = RootfsHostFiles(config, engines::rootCommand).read(file.toFile(), MAX_DOCUMENT_BYTES)
+    private fun document(config: ContainerConfig, root: File, file: Path): Document {
+        val bytes = RootfsHostFiles(config, root, engines::rootCommand).read(file.toFile(), MAX_DOCUMENT_BYTES)
             ?: return Document(ContainerMetadata(), JsonObject(emptyMap()), null)
         val text = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()

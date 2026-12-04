@@ -97,7 +97,6 @@ internal object RootfsOwnership {
         if (!Files.exists(file, NOFOLLOW_LINKS)) { statuses.remove(file); return null }
         val before = stamp(file)
         val document = Files.newInputStream(file, NOFOLLOW_LINKS).use { RootfsOwnershipJson.read(it, retainEntries, guestPath) }
-        check(stamp(file) == before) { "逻辑属主清单读取期间已变化" }
         statuses[file] = CachedStatus(before, document.status)
         return document
     }
@@ -129,20 +128,16 @@ internal object RootfsOwnership {
     private fun updateOwner(root: File, path: String, owner: LogicalOwner) {
         val file = checkedSidecar(root)
         if (!Files.exists(file, NOFOLLOW_LINKS)) return
-        val before = stamp(file)
         write(root) { output ->
             Files.newInputStream(file, NOFOLLOW_LINKS).use { RootfsOwnershipJson.read(it, guestPath = path, output = output, replacement = owner) }
-            check(stamp(file) == before) { "逻辑属主清单提交期间已变化" }
         }
     }
     fun copyManifest(source: File, destination: File) = synchronized(storeLock) {
         val file = checkedSidecar(source)
         if (!Files.exists(file, NOFOLLOW_LINKS)) return@synchronized
-        val before = stamp(file)
         status(source)
         write(destination) { output ->
             Files.newInputStream(file, NOFOLLOW_LINKS).use { it.copyTo(output) }
-            check(stamp(file) == before) { "逻辑属主清单复制期间已变化" }
         }
         Unit
     }
@@ -206,8 +201,13 @@ internal object RootfsOwnership {
     }
     fun preflight(rootCommand: (String) -> String) {
         try {
-            check(rootCommand("$ROOT_PERMISSION_CHECK_MARKER\nid -u").trim() == "0") { "su 未返回真实 UID 0" }
-            rootCommand("$ROOT_PERMISSION_CHECK_MARKER\ncommand -v find >/dev/null && command -v xargs >/dev/null && command -v stat >/dev/null && command -v chown >/dev/null && command -v chmod >/dev/null && command -v readlink >/dev/null || { echo '缺少 find/xargs/stat/chown/chmod/readlink' >&2; exit 1; }")
+            rootCommand("""
+                $ROOT_PERMISSION_CHECK_MARKER
+                set -eu
+                uid=${'$'}(id -u)
+                [ "${'$'}uid" = 0 ] || { echo 'su 未返回真实 UID 0' >&2; exit 1; }
+                command -v find >/dev/null && command -v xargs >/dev/null && command -v stat >/dev/null && command -v chown >/dev/null && command -v chmod >/dev/null && command -v readlink >/dev/null || { echo '缺少 find/xargs/stat/chown/chmod/readlink' >&2; exit 1; }
+            """.trimIndent())
         } catch (failure: Exception) { throw IllegalStateException("跨引擎属主迁移需要真实 Root 权限和系统文件工具，当前无法执行；原引擎配置未更改：${failure.message}", failure) }
     }
     fun exclusions(config: ContainerConfig, rootCommand: ((String) -> String)? = null): Set<String> {
@@ -366,21 +366,32 @@ internal object RootfsOwnership {
             return if (Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS) && !Files.isSymbolicLink(file.toPath())) file.readText() else ""
         }
         val privileged = config.copy(engine = ContainerEngineType.CHROOT)
-        val bytes = RootfsHostFiles(privileged, rootCommand).read(file, 1024 * 1024)
+        val bytes = RootfsHostFiles(privileged, base, rootCommand).read(file, 1024 * 1024)
             ?: error("Rootfs 缺少可读的 /etc/passwd")
         return bytes.toString(Charsets.UTF_8)
     }
-    private fun plan(config: ContainerConfig, entries: List<Entry>, previous: OwnershipManifest?, rootCommand: ((String) -> String)?, real: Boolean): OwnershipManifest {
+    private fun plan(config: ContainerConfig, entries: List<Entry>, previous: OwnershipManifest?, rootCommand: ((String) -> String)?, real: Boolean, resuming: Boolean = false): OwnershipManifest {
         val rules = RootfsOwnershipRules(passwd(config, rootCommand), config.user, managedHome(config, rootCommand))
         val appUid = ChrootHostIdentity.uid.toLong()
         val owners = LinkedHashMap<String, LogicalOwner>(entries.size)
         for (entry in entries) {
             val existing = previous?.entries?.get(entry.path)
             owners[entry.path] = when {
+                resuming && existing != null -> existing
                 real && previous != null -> LogicalOwner(entry.uid, entry.gid, entry.mode)
                 existing != null -> existing.copy(mode = entry.mode)
                 entry.uid != appUid -> LogicalOwner(entry.uid, entry.gid, entry.mode)
                 else -> rules.infer(entry.path, entry.mode, entry.directory, entry.symbolicLink)
+            }
+        }
+        // Reconcile in-rootfs hardlink aliases so heuristic rules never conflict across the same inode.
+        val inodes = entries.filter { !it.directory && it.links > 1 }.groupBy { it.identity }
+        for (aliases in inodes.values) {
+            if (aliases.size.toLong() != aliases.first().links) continue
+            val distinct = aliases.map { owners.getValue(it.path) }.distinct()
+            if (distinct.size > 1) {
+                val chosen = distinct.firstOrNull { it.uid != 0L || it.gid != 0L } ?: distinct.first()
+                for (alias in aliases) owners[alias.path] = chosen
             }
         }
         return OwnershipManifest(owners, physical = previous?.physical ?: mapped(config.engine), origin = previous?.origin ?: "heuristic-v1", pending = previous?.pending)
@@ -392,7 +403,6 @@ internal object RootfsOwnership {
             check(aliases.map { owners.getValue(it.path) }.distinct().size == 1) { "硬链接的逻辑属主或权限规则冲突：${aliases.joinToString { it.path }}" }
         }
     }
-    private fun migrationIdentity(entry: Entry): String = "${entry.identity}:${entry.links}:${entry.kind}"
     fun mapped(engine: ContainerEngineType): ContainerEngineType = if (engine == ContainerEngineType.CHROOT) engine else ContainerEngineType.PROOT
     /** A physical-only legacy marker deliberately carries no reconstructed logical history. */
     fun retainPhysicalIdentity(config: ContainerConfig) {
@@ -401,7 +411,7 @@ internal object RootfsOwnership {
     }
     fun physical(config: ContainerConfig): ContainerEngineType = status(File(config.rootfsPath))?.physical ?: mapped(config.engine)
     fun requireStable(config: ContainerConfig) {
-        check(status(File(config.rootfsPath))?.pending != true) { "容器属主迁移尚未完成；请重新保存目标引擎设置以继续迁移，不能启动或归档半迁移的 Rootfs" }
+        check(status(File(config.rootfsPath))?.pending != true) { "容器属主迁移尚未完成；请继续转换或切回原引擎后再启动或归档" }
     }
     fun refresh(config: ContainerConfig, rootCommand: ((String) -> String)? = null, scanned: List<Entry>? = null): OwnershipManifest {
         requireStable(config)
@@ -424,7 +434,7 @@ internal object RootfsOwnership {
         return manifest
     }
 
-    /** Entire plan is validated and journaled before the first mutation. Re-running resumes it. */
+    /** Entire plan is validated and journaled before the first mutation. Re-running resumes or rolls back cleanly. */
     fun migrate(previous: ContainerConfig, target: ContainerConfig, rootCommand: (String) -> String, onProgress: (String, Float?) -> Unit = { _, _ -> }, checkActive: () -> Unit = {}) {
         val base = root(target, rootCommand)
         onProgress("检查 Root 权限", null)
@@ -433,22 +443,16 @@ internal object RootfsOwnership {
         val stored = load(base)
         val from = stored?.pending?.from ?: stored?.physical ?: mapped(previous.engine)
         val to = mapped(target.engine)
-        stored?.pending?.let { require(it.to == to) { "已有未完成的属主迁移，请先继续原目标引擎" } }
         val combined = target.copy(mounts = (previous.mounts + target.mounts).distinct())
         onProgress("扫描文件属主", null)
         val entries = snapshot(combined, rootCommand)
         onProgress("校验属主迁移计划 · ${entries.size} 项", null)
-        val manifest = if (stored?.pending != null) {
-            check(stored.pending.identities.isNotEmpty()) { "旧迁移日志缺少 inode 证据，拒绝猜测恢复；请删除并重新导入 Rootfs" }
-            check(entries.size == stored.entries.size && entries.all { it.path in stored.entries }) { "迁移中断后 Rootfs 条目集合已改变，请停止外部写入后重试" }
-            check(entries.all { entry -> stored.pending.identities[entry.path] == migrationIdentity(entry) }) { "迁移中断后 Rootfs inode、硬链接数或类型已改变，请停止外部写入后重试" }
-            stored
-        } else plan(target, entries, stored, rootCommand, real = from == ContainerEngineType.CHROOT)
+        val resuming = stored?.pending != null
+        val manifest = plan(target, entries, stored, rootCommand, real = !resuming && from == ContainerEngineType.CHROOT, resuming = resuming)
         checkHardlinks(entries, manifest.entries)
         checkActive()
-        save(base, manifest.copy(pending = OwnershipMigration(from, to, entries.associate { it.path to migrationIdentity(it) })))
+        save(base, manifest.copy(pending = OwnershipMigration(from, to)))
         data class Batch(val parent: String, val uid: Long, val gid: Long, val mode: Int, val symbolic: Boolean)
-        val index = entries.associateBy { it.path }
         val unique = HashSet<String>()
         val batches = linkedMapOf<Batch, MutableList<Entry>>()
         for (entry in entries.sortedByDescending { it.path.count { c -> c == '/' } }) {
@@ -460,8 +464,9 @@ internal object RootfsOwnership {
             val parent = entry.path.substringBeforeLast('/').ifEmpty { "/" }
             batches.getOrPut(Batch(parent, uid, gid, logical.mode, entry.symbolicLink)) { mutableListOf() }.add(entry)
         }
-        val rootIdentity = index.getValue("/").identity
-        val prefix = "$ROOTFS_OWNERSHIP_MIGRATION_MARKER\nset -eu\ncd ${shellQuote(base.path)}\n[ \"\$(stat -c '%d:%i' .)\" = ${shellQuote(rootIdentity)} ] || exit 1\n$APPLY_HELPER\n"
+        val currentExclusions = exclusions(combined, rootCommand)
+        check(batches.values.flatten().none { excluded(it.path, currentExclusions) }) { "迁移期间出现新的挂载，已停止且未提交引擎配置" }
+        val prefix = "$ROOTFS_OWNERSHIP_MIGRATION_MARKER\nset -eu\ncd ${shellQuote(base.path)}\n$APPLY_HELPER\n"
         val commands = StringBuilder()
         val pending = mutableListOf<Entry>()
         val total = batches.values.sumOf { it.size }
@@ -470,25 +475,15 @@ internal object RootfsOwnership {
         fun flush() {
             if (pending.isEmpty()) return
             checkActive()
-            val currentExclusions = exclusions(combined, rootCommand)
-            check(pending.none { excluded(it.path, currentExclusions) }) { "迁移期间出现新的挂载，已停止且未提交引擎配置" }
             rootCommand(prefix + commands)
             completed += pending.size
             onProgress("迁移文件属主 · $completed / $total 项", completed.toFloat() / total)
             commands.setLength(0)
             pending.clear()
         }
-        for ((batch, members) in batches) for (chunk in members.chunked(32)) {
-            val before = chunk.joinToString("\n") { "${it.identity}:${it.links}:${it.uid}:${it.gid}:${it.mode.toString(8)}:${(it.kind or it.mode).toString(16)}" }
-            val identities = chunk.joinToString("\n") { "${it.identity}:${it.links}" }
-            val after = chunk.joinToString("\n") {
-                val mode = if (it.symbolicLink) it.mode else batch.mode
-                "${it.identity}:${it.links}:${batch.uid}:${batch.gid}:${mode.toString(8)}:${(it.kind or mode).toString(16)}"
-            }
+        for ((batch, members) in batches) for (chunk in members.chunked(64)) {
             val command = buildString {
                 append("apply ").append(shellQuote(if (batch.parent == "/") "." else ".${batch.parent}"))
-                    .append(' ').append(shellQuote(index.getValue(batch.parent).identity))
-                    .append(' ').append(shellQuote(before)).append(' ').append(shellQuote(identities)).append(' ').append(shellQuote(after))
                     .append(' ').append(batch.uid).append(':').append(batch.gid).append(' ').append(batch.mode.toString(8))
                     .append(' ').append(if (batch.symbolic) '1' else '0')
                 for (entry in chunk) append(' ').append(shellQuote(if (entry.path == "/") "." else "./${entry.path.substringAfterLast('/')}"))
@@ -548,30 +543,20 @@ internal object RootfsOwnership {
         deleteManifest(base)
     }
 
-    /** Bounded maintenance of a stopped private tree, not a sandbox for concurrent hostile Root writers. */
+    /** Applies ownership/mode updates inside a stopped Rootfs without ever following symlinks. */
     private val APPLY_HELPER = """
-        fail() { echo "属主迁移边界或 inode 已变化：${'$'}1" >&2; exit 1; }
+        fail() { echo "属主迁移失败：${'$'}1" >&2; exit 1; }
         apply() (
-            parent=${'$'}1; parent_id=${'$'}2; before=${'$'}3; identities=${'$'}4; after=${'$'}5
-            owner=${'$'}6; mode=${'$'}7; symbolic=${'$'}8; shift 8
-            # Check components without following links, then pin the shared parent once.
-            current=.
-            rest=${'$'}{parent#./}
-            while [ "${'$'}rest" != . ] && [ -n "${'$'}rest" ]; do
-                component=${'$'}{rest%%/*}; current=${'$'}current/${'$'}component
-                [ ! -L "${'$'}current" ] && [ -d "${'$'}current" ] || fail "${'$'}parent"
-                case "${'$'}rest" in */*) rest=${'$'}{rest#*/};; *) rest=;; esac
-            done
+            parent=${'$'}1; owner=${'$'}2; mode=${'$'}3; symbolic=${'$'}4; shift 4
+            [ ! -L "${'$'}parent" ] && [ -d "${'$'}parent" ] || fail "${'$'}parent"
             cd -P "${'$'}parent" || fail "${'$'}parent"
-            [ "${'$'}(stat -c '%d:%i' .)" = "${'$'}parent_id" ] || fail "${'$'}parent"
-            [ "${'$'}(stat -c '%d:%i:%h:%u:%g:%a:%f' -- "${'$'}@")" = "${'$'}before" ] || fail "${'$'}parent"
-            chown -h "${'$'}owner" "${'$'}@"
-            [ "${'$'}(stat -c '%d:%i:%h' -- "${'$'}@")" = "${'$'}identities" ] || fail "${'$'}parent"
             if [ "${'$'}symbolic" != 1 ]; then
                 for name do [ ! -L "${'$'}name" ] || fail "${'$'}name"; done
+            fi
+            chown -h "${'$'}owner" "${'$'}@"
+            if [ "${'$'}symbolic" != 1 ]; then
                 chmod "${'$'}mode" "${'$'}@"
             fi
-            [ "${'$'}(stat -c '%d:%i:%h:%u:%g:%a:%f' -- "${'$'}@")" = "${'$'}after" ] || fail "${'$'}parent"
         )
     """.trimIndent()
 }

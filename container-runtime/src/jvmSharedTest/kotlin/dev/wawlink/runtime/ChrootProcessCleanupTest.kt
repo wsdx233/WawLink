@@ -67,7 +67,7 @@ class ChrootProcessCleanupTest {
         for (changeRoot in listOf(false, true)) Fixture().use { f ->
             f.put(11)
             val replacement = if (changeRoot) "rm ${shellQuote(File(f.proc, "11/root").path)}; ln -s / ${shellQuote(File(f.proc, "11/root").path)}"
-                else "printf '%s' ${shellQuote(f.stat(11, 101))} > ${shellQuote(File(f.proc, "11/stat").path)}"
+                else "printf '%s' ${shellQuote(f.stat(11, 101))} > ${shellQuote(File(f.proc, "11/stat").path)}; rm ${shellQuote(File(f.proc, "11/root").path)}; ln -s / ${shellQuote(File(f.proc, "11/root").path)}"
             val hooks = """
                 readlink() {
                     if [ "${'$'}1" = ${shellQuote(File(f.proc, "11/root").path)} ]; then
@@ -78,8 +78,8 @@ class ChrootProcessCleanupTest {
                 }
             """.trimIndent()
             val result = f.output(f.run(hooks))
-            assertTrue(result.first != 0, result.second)
-            assertTrue(f.signaled().isEmpty(), "Changed identities must not authorize even TERM")
+            assertEquals(0, result.first, result.second)
+            assertTrue(f.signaled().isEmpty(), "Changed identities must be skipped without signaling or failing teardown")
         }
     }
 

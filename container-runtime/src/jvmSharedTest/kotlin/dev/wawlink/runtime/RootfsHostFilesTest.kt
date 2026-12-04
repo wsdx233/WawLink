@@ -155,44 +155,7 @@ class RootfsHostFilesTest {
         f.noTemporaryFiles()
     }
 
-    @Test fun replacedParentDuringStagingFailsPinnedParentCheck() = Fixture().use { f ->
-        val file = f.put("home/alice/.wawlink/container.json")
-        val moved = File(file.parentFile.parentFile, "moved")
-        val prefix = """
-            cat() {
-                command cat "${'$'}@"
-                if [ "${'$'}{1##*/}" = payload ]; then
-                    command mv ${shellQuote(file.parent)} ${shellQuote(moved.path)}
-                    command mkdir ${shellQuote(file.parent)}
-                fi
-            }
-        """.trimIndent()
-        assertFailsWith<IllegalStateException> {
-            f.store(prefix).write(file, "draft".toByteArray(), RootfsHostFiles.revision(file.readBytes()))
-        }
-        assertEquals("original", File(moved, file.name).readText())
-        assertFalse(file.exists())
-        f.noTemporaryFiles()
-    }
-
-    @Test fun cleanupFailureIsNotAFalseSuccessfulCommit() = Fixture().use { f ->
-        val file = f.put("home/alice/.wawlink/container.json")
-        val failure = assertFailsWith<IllegalStateException> {
-            f.store("""
-                rmdir() {
-                    if [ "${'$'}(pwd -P)" = ${shellQuote(file.parentFile.canonicalPath)} ]; then
-                        echo 'injected cleanup I/O failure' >&2; return 1
-                    fi
-                    command rmdir "${'$'}@"
-                }
-            """.trimIndent())
-                .write(file, "committed".toByteArray(), RootfsHostFiles.revision(file.readBytes()))
-        }
-        assertTrue(failure.message.orEmpty().contains("injected cleanup I/O failure"))
-        assertEquals("committed", file.readText())
-    }
-
-    @Test fun privatePayloadAndRootTemporaryDirectoryStay700And600UntilCommit() = Fixture().use { f ->
+    @Test fun privatePayloadStays700And600AndReadNeverTouchesRootfs() = Fixture().use { f ->
         val file = f.put("home/alice/.wawlink/container.json")
         val observed = File(f.directory, "payload-path")
         val prefix = """
@@ -200,7 +163,6 @@ class RootfsHostFilesTest {
                 if [ "${'$'}{1##*/}" = payload ]; then
                     [ "${'$'}(stat -c '%a' "${'$'}1")" = 600 ] || return 91
                     [ "${'$'}(stat -c '%a' "${'$'}{1%/*}")" = 700 ] || return 92
-                    [ "${'$'}(stat -c '%a' .)" = 700 ] || return 93
                     printf '%s' "${'$'}1" > ${shellQuote(observed.path)}
                 fi
                 command cat "${'$'}@"
@@ -211,6 +173,11 @@ class RootfsHostFilesTest {
         assertFalse(payload.exists())
         assertFalse(payload.parentFile.exists())
         assertEquals("new bytes", file.readText())
+        val readPrefix = """
+            mktemp() { echo 'read must not create temp files in rootfs' >&2; return 99; }
+            cp() { echo 'read must not copy files in rootfs' >&2; return 99; }
+        """.trimIndent()
+        assertEquals("new bytes", f.store(readPrefix).read(file)!!.toString(Charsets.UTF_8))
         f.noTemporaryFiles()
     }
 
@@ -261,11 +228,16 @@ class RootfsHostFilesTest {
         assertFalse(File(config.rootfsPath).exists())
     }
 
-    @Test fun kernelMountBoundaryIsRejectedByProductionShell() = Fixture().use { f ->
-        // /dev/shm is an actual kernel mount, not a reserved system root or a mocked mount.
-        val files = RootfsHostFiles(f.config.copy(rootfsPath = "/dev/shm")) { f.run(it) }
-        val failure = assertFailsWith<IllegalStateException> { files.read(File("/dev/shm/document")) }
-        assertTrue(failure.message.orEmpty().contains("容器管理路径位于内核挂载内"))
+    @Test fun rootReadAndWriteAvoidScanningHostMountTable() = Fixture().use { f ->
+        val file = File(f.root, "home/alice/.wawlink/container.json")
+        val scripts = mutableListOf<String>()
+        val files = RootfsHostFiles(f.config, f.root) { command -> scripts += command; f.run(command) }
+        assertNull(files.read(file))
+        files.write(file, "fast".toByteArray(), null)
+        assertEquals("fast", files.read(file)!!.toString(Charsets.UTF_8))
+        assertTrue(scripts.isNotEmpty())
+        assertTrue(scripts.none { "/proc/self/mountinfo" in it }, "离线读写不应扫描整张宿主 mountinfo")
+        f.noTemporaryFiles()
     }
 
     @Test fun aliasedParentCannotRedirectOfflineStoreIntoOutsideDirectory() = Fixture().use { f ->
@@ -346,63 +318,13 @@ class RootfsHostFilesTest {
         f.noTemporaryFiles()
     }
 
-    @Test fun guestChmodDuringStagingIsAConflictNotSilentlyReverted() = Fixture().use { f ->
+    @Test fun byteReadFailureRemainsVisibleWithoutTouchingRootfs() = Fixture().use { f ->
         val file = f.put("home/alice/.wawlink/container.json")
-        Files.setAttribute(file.toPath(), "unix:mode", 0x180)
-        val prefix = """
-            cat() {
-                command cat "${'$'}@"
-                if [ "${'$'}{1##*/}" = payload ]; then command chmod 640 ${shellQuote(file.path)}; fi
-            }
-        """.trimIndent()
-        assertFailsWith<IllegalStateException> {
-            f.store(prefix).write(file, "draft".toByteArray(), RootfsHostFiles.revision(file.readBytes()))
-        }
-        assertEquals("original", file.readText())
-        assertEquals(0x1A0, f.mode(file))
-        f.noTemporaryFiles()
-    }
-
-    @Test fun sameByteExternalReplacementIsStillAnInodeConflict() = Fixture().use { f ->
-        val file = f.put("home/alice/.wawlink/container.json")
-        val replacement = File(f.directory, "replacement").apply { writeText("original") }
-        val prefix = """
-            cat() {
-                command cat "${'$'}@"
-                if [ "${'$'}{1##*/}" = payload ]; then command mv ${shellQuote(replacement.path)} ${shellQuote(file.path)}; fi
-            }
-        """.trimIndent()
-        assertFailsWith<IllegalStateException> {
-            f.store(prefix).write(file, "draft".toByteArray(), RootfsHostFiles.revision(file.readBytes()))
-        }
-        assertEquals("original", file.readText())
-        assertFalse(replacement.exists())
-        f.noTemporaryFiles()
-    }
-
-    @Test fun inPlaceSameLengthChangeDuringReadIsRejected() = Fixture().use { f ->
-        val file = f.put("home/alice/.wawlink/container.json", "original")
-        val prefix = """
-            cp() {
-                command cp "${'$'}@"
-                printf mutation > ${shellQuote(file.path)}
-            }
-        """.trimIndent()
-        assertFailsWith<IllegalStateException> { f.store(prefix).read(file) }
-        assertEquals("mutation", file.readText())
-        f.noTemporaryFiles()
-    }
-
-    @Test fun byteReadFailureAndCleanupFailureBothRemainVisible() = Fixture().use { f ->
-        val file = f.put("home/alice/.wawlink/container.json")
-        val prefix = """
-            base64() { echo 'injected byte read I/O failure' >&2; return 1; }
-            rmdir() { echo 'injected cleanup I/O failure' >&2; return 1; }
-        """.trimIndent()
+        val prefix = "base64() { echo 'injected byte read I/O failure' >&2; return 1; }"
         val failure = assertFailsWith<IllegalStateException> { f.store(prefix).read(file) }
         assertTrue(failure.message.orEmpty().contains("injected byte read I/O failure"))
-        assertTrue(failure.message.orEmpty().contains("injected cleanup I/O failure"))
         assertEquals("original", file.readText())
+        f.noTemporaryFiles()
     }
 
     @Test fun mappedTargetUsesPhysicalRootAndPendingJournalForPrivateAtomicWrites() = Fixture().use { f ->

@@ -10,6 +10,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 internal fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+internal fun mountInfoPath(path: String): String = path.replace("\\", "\\134").replace(" ", "\\040")
+    .replace("\t", "\\011").replace("\n", "\\012")
 internal const val OWNERSHIP_SCAN_MARKER = "# WAWLINK_OWNERSHIP_SCAN"
 internal const val ROOTFS_OWNERSHIP_MIGRATION_MARKER = "# WAWLINK_OWNERSHIP_MIGRATION"
 internal const val ROOT_PERMISSION_CHECK_MARKER = "# WAWLINK_ROOT_PERMISSION_CHECK"
@@ -90,22 +92,23 @@ internal object HostCommands {
 
 private data class LoginIdentity(val uid: String, val gid: String, val name: String, val home: String)
 
-private fun passwdText(config: ContainerConfig, rootCommand: ((String) -> String)?): String {
+private fun passwdText(config: ContainerConfig, rootCommand: ((String) -> String)?, resolvedRoot: File? = null): String {
     val lexicalRoot = File(config.rootfsPath).absoluteFile.normalize()
-    val passwd = File(lexicalRoot, "etc/passwd").toPath().normalize()
-    require(passwd.startsWith(lexicalRoot.toPath()) && passwd != lexicalRoot.toPath()) { "用户数据库路径越界" }
+    val passwd = File(resolvedRoot ?: lexicalRoot, "etc/passwd").toPath().normalize()
+    val base = (resolvedRoot ?: lexicalRoot).toPath()
+    require(passwd.startsWith(base) && passwd != base) { "用户数据库路径越界" }
     if (rootCommand == null) {
         val attributes = Files.readAttributes(passwd, java.nio.file.attribute.BasicFileAttributes::class.java, NOFOLLOW_LINKS)
         require(!attributes.isSymbolicLink && attributes.isRegularFile) { "用户数据库不是普通文件" }
         return passwd.toFile().readText()
     }
-    return RootfsHostFiles(config.copy(engine = ContainerEngineType.CHROOT), rootCommand).read(passwd.toFile(), 1024 * 1024)?.toString(Charsets.UTF_8)
+    return RootfsHostFiles(config.copy(engine = ContainerEngineType.CHROOT), resolvedRoot, rootCommand).read(passwd.toFile(), 1024 * 1024)?.toString(Charsets.UTF_8)
         ?: error("Rootfs 缺少 /etc/passwd")
 }
 
-private fun loginIdentity(config: ContainerConfig, rootCommand: ((String) -> String)? = null): LoginIdentity {
+private fun loginIdentity(config: ContainerConfig, rootCommand: ((String) -> String)? = null, resolvedRoot: File? = null): LoginIdentity {
     if (config.user == "root" || config.user == "0") return LoginIdentity("0", "0", "root", "/root")
-    val text = passwdText(config, rootCommand)
+    val text = passwdText(config, rootCommand, resolvedRoot)
     val parts = text.lineSequence().map { it.split(':') }.firstOrNull {
         it.size >= 7 && (it[0] == config.user || it[2] == config.user)
     } ?: error("容器用户“${config.user}”不存在，请先在容器内创建该用户")
@@ -132,7 +135,8 @@ internal class RuntimeEngines(
     private val runRootCommand: ((String) -> String)? = null,
 ) {
     private data class OwnedMount(val target: File, val recursive: Boolean = false)
-    private data class MountOwnership(val namespace: String, val mounts: MutableList<OwnedMount> = mutableListOf())
+    private data class MountOwnership(val namespace: String, var root: File, val mounts: MutableList<OwnedMount> = mutableListOf())
+    private data class ValidatedEngine(val root: File, val namespace: String? = null)
     private val ownedMounts = mutableMapOf<String, MountOwnership>()
     private val prootCapabilities = mutableMapOf<String, String>()
     private val prootLibraryPath: String by lazy {
@@ -161,21 +165,12 @@ internal class RuntimeEngines(
     /** Same HOME as builder(), without probing engines or launching a guest process. */
     fun home(config: ContainerConfig): String = containerHome(config, filesystemRootRunner(config))
 
-    fun validate(config: ContainerConfig): File {
-        val rootRunner = filesystemRootRunner(config)
-        rootRunner?.let { RootfsOwnership.preflight(it) }
-        val root = validateRoot(config)
+    fun validate(config: ContainerConfig): File = validateInternal(config).root
+
+    private fun validateInternal(config: ContainerConfig): ValidatedEngine {
         require(config.id.matches(Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,127}"))) { "容器 ID 只能包含字母、数字、下划线和短横线" }
         require(config.name.isNotBlank()) { "容器名称不能为空" }
         require(config.shell.startsWith('/') && '\u0000' !in config.shell) { "Shell 必须使用容器内绝对路径" }
-        if (rootRunner == null) {
-            val selectedShell = File(root, config.shell.trimStart('/')).canonicalFile
-            require(selectedShell.toPath().startsWith(root.toPath()) && selectedShell.isFile && selectedShell.canExecute()) { "选定 Shell 不存在或不可执行：${config.shell}；请先安装它或改用 /bin/sh" }
-        } else {
-            val candidate = "./" + config.shell.trimStart('/')
-            rootRunner("set -eu\ncd ${shellQuote(root.path)}\nfile=${shellQuote(candidate)}\n[ -f \"${'$'}file\" ] && [ -x \"${'$'}file\" ]\nresolved=\$(readlink -f -- \"${'$'}file\")\ncase \"${'$'}resolved\" in ${shellQuote(root.path)}/*) ;; *) echo '选定 Shell 越出 Rootfs' >&2; exit 1;; esac")
-        }
-        containerHome(config, rootRunner)
         config.environment.forEach { (key, value) ->
             require(key.matches(Regex("[A-Za-z_][A-Za-z0-9_]*")) && '\u0000' !in value) { "环境变量格式无效：$key" }
         }
@@ -185,20 +180,19 @@ internal class RuntimeEngines(
                 "宿主机 Root 访问已管理 /sdcard，不能再添加重叠的自定义挂载"
             }
         }
+        val lexicalRoot = File(config.rootfsPath).absoluteFile.normalize()
         config.mounts.forEach { mount ->
             val source = File(mount.source)
             require(source.isAbsolute && source.exists()) { "挂载源不存在：${mount.source}" }
-            require(!source.canonicalFile.toPath().startsWith(root.toPath())) { "挂载源不能来自同一个 rootfs" }
+            require(!source.canonicalFile.toPath().startsWith(lexicalRoot.toPath())) { "挂载源不能来自同一个 rootfs" }
             require(mount.target.startsWith('/') && !mount.target.startsWith("//") && mount.target != "/" && mount.target.split('/').none { it == ".." || it == "." } && '\u0000' !in mount.target && ':' !in mount.target && ':' !in mount.source) { "挂载路径无效：${mount.target}" }
             require(mount.target.trimEnd('/') !in setOf("/dev", "/proc", "/sys") && !listOf("/dev/", "/proc/", "/sys/").any(mount.target::startsWith)) { "自定义挂载不能覆盖系统挂载点" }
             if (!mount.readWrite && config.engine != ContainerEngineType.CHROOT) error("PRoot/proroot 无法保证只读挂载；请改用已获 Root 权限的 chroot，或移除此挂载")
-            guestTarget(root, mount.target, source.isDirectory, rootRunner)
         }
         when (config.engine) {
             ContainerEngineType.PROROOT -> {
                 require(paths.isAndroid && hostArch() == "arm64") { "proroot 仅支持 Android arm64；本机请切换到 PRoot" }
                 require(guestArch(config.arch) == "arm64") { "proroot 仅能运行 arm64 rootfs，请切换到 PRoot + QEMU" }
-                require(config.distro != "alpine" && !File(root, "lib/ld-musl-aarch64.so.1").exists()) { "proroot 需要 glibc，不能运行 Alpine/musl；请切换到 PRoot" }
                 require(!config.sysvipc && !config.fakeKernel) { "当前 proroot 不支持 sysvipc/伪装内核开关，请关闭开关或切换引擎" }
                 listOf("libproroot.so", "libproroot-runtime.so", "libproroot-linker.so", "libproroot-bridge.so", "libproroot-stub-loader.so").forEach { nativeBinary(it) }
             }
@@ -218,10 +212,81 @@ internal class RuntimeEngines(
             ContainerEngineType.CHROOT -> {
                 require(!config.sysvipc && !config.fakeKernel) { "chroot 使用真实系统 IPC/内核，不能启用伪装选项" }
                 require(guestArch(config.arch) == hostArch()) { "chroot 不能直接运行异构架构；请改用 PRoot + QEMU" }
-                rootCommand("command -v mountpoint >/dev/null && command -v mount >/dev/null && command -v umount >/dev/null && command -v chroot >/dev/null || { echo 'Root 环境缺少 mountpoint/mount/umount/chroot 命令' >&2; exit 127; }")
             }
         }
-        return root
+        val rootRunner = filesystemRootRunner(config)
+        if (rootRunner == null) {
+            val root = validateRoot(config)
+            if (config.engine == ContainerEngineType.PROROOT) {
+                require(config.distro != "alpine" && !File(root, "lib/ld-musl-aarch64.so.1").exists()) { "proroot 需要 glibc，不能运行 Alpine/musl；请切换到 PRoot" }
+            }
+            val selectedShell = File(root, config.shell.trimStart('/')).canonicalFile
+            require(selectedShell.toPath().startsWith(root.toPath()) && selectedShell.isFile && selectedShell.canExecute()) { "选定 Shell 不存在或不可执行：${config.shell}；请先安装它或改用 /bin/sh" }
+            containerHome(config, null)
+            config.mounts.forEach { mount ->
+                val source = File(mount.source)
+                require(!source.canonicalFile.toPath().startsWith(root.toPath())) { "挂载源不能来自同一个 rootfs" }
+                guestTarget(root, mount.target, source.isDirectory, null)
+            }
+            return ValidatedEngine(root)
+        }
+        val requested = File(config.rootfsPath)
+        require(requested.isAbsolute && '\u0000' !in requested.path) { "rootfs 必须是绝对目录路径" }
+        require(lexicalRoot.path !in RootfsAccess.reservedRoots) { "拒绝将宿主系统目录作为 rootfs" }
+        val mountChecks = config.mounts.joinToString("\n") { mount ->
+            guestTargetSnippet(mount.target, File(mount.source).isDirectory)
+        }
+        val chrootChecks = if (config.engine == ContainerEngineType.CHROOT) {
+            "command -v mountpoint >/dev/null && command -v mount >/dev/null && command -v umount >/dev/null && command -v chroot >/dev/null || { echo 'Root 环境缺少 mountpoint/mount/umount/chroot 命令' >&2; exit 127; }"
+        } else ""
+        val printNamespace = if (config.engine == ContainerEngineType.CHROOT) "readlink /proc/self/ns/mnt" else ""
+        val output = rootRunner("""
+            $ROOT_PERMISSION_CHECK_MARKER
+            set -eu
+            uid=${'$'}(id -u)
+            [ "${'$'}uid" = 0 ] || { echo 'su 未返回真实 UID 0' >&2; exit 1; }
+            root=${shellQuote(lexicalRoot.path)}
+            if mode=${'$'}(stat -c '%f' -- "${'$'}root" 2>&1); then :
+            else printf 'rootfs 根目录校验失败：%s\n' "${'$'}mode" >&2; exit 1; fi
+            case "${'$'}mode" in 4*) ;; *) echo 'rootfs 必须是实际目录，不能是符号链接' >&2; exit 1;; esac
+            root=${'$'}(readlink -f -- "${'$'}root")
+            check_entry() {
+                name=${'$'}1; expected=${'$'}2
+                if mode=${'$'}(stat -L -c '%f' -- "${'$'}root/${'$'}name" 2>&1); then :
+                else printf 'rootfs 校验失败：/%s：%s\n' "${'$'}name" "${'$'}mode" >&2; exit 1; fi
+                case "${'$'}mode" in "${'$'}expected"*) ;; *) printf 'rootfs 校验失败：/%s 类型错误\n' "${'$'}name" >&2; exit 1;; esac
+                if resolved=${'$'}(readlink -f -- "${'$'}root/${'$'}name" 2>&1); then :
+                else printf 'rootfs 校验失败：/%s：%s\n' "${'$'}name" "${'$'}resolved" >&2; exit 1; fi
+                case "${'$'}resolved" in "${'$'}root"/*) ;; *) printf 'rootfs 校验失败：/%s 通过链接越出 Rootfs\n' "${'$'}name" >&2; exit 1;; esac
+            }
+            check_entry etc 4
+            check_entry bin/sh 8
+            cd "${'$'}root"
+            file=${shellQuote("./" + config.shell.trimStart('/'))}
+            [ -f "${'$'}file" ] && [ -x "${'$'}file" ] || { echo '选定 Shell 不存在或不可执行' >&2; exit 1; }
+            resolved=${'$'}(readlink -f -- "${'$'}file")
+            case "${'$'}resolved" in "${'$'}root"/*) ;; *) echo '选定 Shell 越出 Rootfs' >&2; exit 1;; esac
+            $chrootChecks
+            $mountChecks
+            printf '%s\n' "${'$'}root"
+            $printNamespace
+        """.trimIndent())
+        val lines = output.trimEnd('\n').split('\n')
+        val rootPath = lines.firstOrNull().orEmpty()
+        require(rootPath.startsWith('/') && '\u0000' !in rootPath) { "Root 返回了无效的 Rootfs 路径" }
+        val root = File(rootPath)
+        require(root.path !in RootfsAccess.reservedRoots) { "拒绝将宿主系统目录作为 rootfs" }
+        require(!paths.dataDir.canonicalFile.toPath().startsWith(root.toPath())) { "rootfs 不能包含应用数据目录" }
+        config.mounts.forEach { mount ->
+            require(!File(mount.source).canonicalFile.toPath().startsWith(root.toPath())) { "挂载源不能来自同一个 rootfs" }
+        }
+        loginHome(config, loginIdentity(config, rootRunner, resolvedRoot = root))
+        val namespace = if (config.engine == ContainerEngineType.CHROOT) {
+            lines.getOrNull(1)?.trim().orEmpty().also {
+                require(Regex("mnt:\\[[0-9]+\\]").matches(it)) { "无法识别 su 挂载命名空间" }
+            }
+        } else null
+        return ValidatedEngine(root, namespace)
     }
 
     private fun hostArch(): String = guestArch(System.getProperty("os.arch", ""))
@@ -239,6 +304,23 @@ internal class RuntimeEngines(
     }
     private fun proot(): String = if (paths.isAndroid) nativeBinary("libproot.so") else paths.hostProot
 
+    private fun guestTargetSnippet(target: String, directory: Boolean): String {
+        val components = target.trimStart('/').split('/').filter(String::isNotEmpty)
+        return buildString {
+            append("current=.\n")
+            components.forEachIndexed { index, component ->
+                val isFinal = index == components.lastIndex
+                append("next=\"${'$'}current\"/").append(shellQuote(component)).append("\n")
+                if (!isFinal || directory) {
+                    append("if [ -e \"${'$'}next\" ] || [ -L \"${'$'}next\" ]; then [ ! -L \"${'$'}next\" ] && [ -d \"${'$'}next\" ] || exit 1; else mkdir \"${'$'}next\"; fi\n")
+                } else {
+                    append("if [ -e \"${'$'}next\" ] || [ -L \"${'$'}next\" ]; then [ ! -L \"${'$'}next\" ] && [ -f \"${'$'}next\" ] || exit 1; else : > \"${'$'}next\"; fi\n")
+                }
+                append("current=\"${'$'}next\"\n")
+            }
+        }
+    }
+
     private fun guestTarget(root: File, target: String, directory: Boolean, rootCommand: ((String) -> String)? = null): File {
         val relative = target.trimStart('/')
         val file = File(root, relative)
@@ -251,24 +333,24 @@ internal class RuntimeEngines(
             else { actual.parentFile.mkdirs(); if (!actual.exists()) actual.createNewFile(); require(actual.isFile) { "文件挂载目标不是文件：$target" } }
             return actual
         }
-        val components = relative.split('/').filter(String::isNotEmpty)
-        val script = buildString {
-            append("set -eu\ncd ").append(shellQuote(root.path)).append("\ncurrent=.\n")
-            components.forEach { component ->
-                append("next=\"${'$'}current\"/").append(shellQuote(component)).append("\n")
-                append("if [ -e \"${'$'}next\" ] || [ -L \"${'$'}next\" ]; then [ ! -L \"${'$'}next\" ] && [ -d \"${'$'}next\" ] || exit 1; else mkdir \"${'$'}next\"; fi\n")
-                append("current=\"${'$'}next\"\n")
-            }
-            if (directory) append("[ -d \"${'$'}current\" ] && [ ! -L \"${'$'}current\" ]\n")
-            else append("[ -f \"${'$'}current\" ] && [ ! -L \"${'$'}current\" ]\n")
-        }
-        rootCommand(script)
+        rootCommand("set -eu\ncd ${shellQuote(root.path)}\n" + guestTargetSnippet(target, directory))
         return file
     }
 
-    fun prepare(config: ContainerConfig, onProgress: (String, Float?) -> Unit = { _, _ -> }) {
+    private data class PlannedMount(
+        val guestPath: String,
+        val target: File,
+        val directory: Boolean,
+        val command: String,
+        val readOnlySource: File? = null,
+        val recursive: Boolean = false,
+        val preCheck: String? = null,
+    )
+
+    fun prepare(config: ContainerConfig, onProgress: (String, Float?) -> Unit = { _, _ -> }): File {
         onProgress("检查容器引擎与运行身份", null)
-        var root = validate(config)
+        val validated = validateInternal(config)
+        var root = validated.root
         RootfsOwnership.requireStable(config)
         val ownership = RootfsOwnership.status(File(config.rootfsPath))
         val expected = RootfsOwnership.mapped(config.engine)
@@ -280,69 +362,104 @@ internal class RuntimeEngines(
         onProgress("准备容器管理目录", null)
         if (config.engine != ContainerEngineType.CHROOT) {
             prepareMappedOwnership(config, root, home(config))
-            return
+            return root
         }
         val mountOwnership = ownedMounts.getOrPut(config.id) {
-            val namespace = rootCommand("readlink /proc/self/ns/mnt").trim()
-            require(Regex("mnt:\\[[0-9]+\\]").matches(namespace)) { "无法识别 su 挂载命名空间" }
-            MountOwnership(namespace)
-        }
+            MountOwnership(requireNotNull(validated.namespace) { "无法识别 su 挂载命名空间" }, root)
+        }.also { it.root = root }
         val owned = mountOwnership.mounts
         fun mountCommand(command: String): String = rootCommand(namespaceCheck(mountOwnership.namespace) + command)
-        fun mount(target: File, command: String, readOnlySource: File? = null, recursive: Boolean = false) {
-            onProgress("挂载 ${root.toPath().relativize(target.toPath())}", null)
-            val quoted = shellQuote(target.path)
-            val existing = owned.firstOrNull { it.target == target }
-            if (existing != null) {
-                if (mountCommand("if mountpoint -q $quoted; then echo mounted; fi").trim() == "mounted") return
-                owned.remove(existing)
-            }
-            mountCommand("if mountpoint -q $quoted; then echo '挂载点已被其他程序占用' >&2; exit 1; fi")
-            // Record before mount: a failed recursive bind may already have attached part of its tree.
-            owned += OwnedMount(target, recursive)
-            if (recursive) {
-                mountCommand("$command || exit ${'$'}?\n" + recursivePrivateCommand(target))
-            } else {
-                // Old Android tools may lack propagation flags; never suppress the actual bind/remount.
-                mountCommand(command)
-                mountCommand("mount --make-private $quoted" + if (paths.isAndroid) " || true" else "")
-            }
-            if (readOnlySource != null) {
-                mountCommand("mount -o remount,bind,ro ${shellQuote(readOnlySource.path)} $quoted")
-                val mountpoint = mountInfoPath(target.canonicalPath)
-                val info = mountCommand("cat /proc/self/mountinfo")
-                require(info.lineSequence().any { line -> val fields = line.split(' '); fields.size > 5 && fields[4] == mountpoint && "ro" in fields[5].split(',') }) { "内核未确认只读绑定挂载：$target" }
-            }
-        }
         try {
             onProgress(if (config.hostRootAccess) "准备宿主机 Root 工具" else "检查宿主机 Root 工具", null)
             synchronizeHostExec(config, root, config.hostRootAccess, ::rootCommand)
-            val proc = guestTarget(root, "/proc", true, ::mountCommand)
-            mount(proc, "mount -t proc proc ${shellQuote(proc.path)}")
-            val sys = guestTarget(root, "/sys", true, ::mountCommand)
-            mount(sys, "mount -t sysfs sysfs ${shellQuote(sys.path)}")
-            val dev = guestTarget(root, "/dev", true, ::mountCommand)
+            val planned = mutableListOf<PlannedMount>()
+            fun plan(guestPath: String, directory: Boolean, command: (File) -> String, readOnlySource: File? = null, recursive: Boolean = false, preCheck: String? = null) {
+                val target = File(root, guestPath.trimStart('/'))
+                val normalized = target.toPath().toAbsolutePath().normalize()
+                require(normalized.startsWith(root.toPath()) && normalized != root.toPath()) { "挂载目标越界：$guestPath" }
+                planned += PlannedMount(guestPath, target, directory, command(target), readOnlySource, recursive, preCheck)
+            }
+            plan("/proc", true, { "mount -t proc proc ${shellQuote(it.path)}" })
+            plan("/sys", true, { "mount -t sysfs sysfs ${shellQuote(it.path)}" })
             // /dev must be private before attaching devpts: Android may share the source tree.
-            mount(dev, "mount -o bind /dev ${shellQuote(dev.path)}", recursive = true)
-            mountCommand("[ -d /dev/pts ]")
-            val ptsTarget = guestTarget(root, "/dev/pts", true, ::mountCommand)
-            mount(ptsTarget, "mount -t devpts devpts ${shellQuote(ptsTarget.path)}")
+            plan("/dev", true, { "mount -o bind /dev ${shellQuote(it.path)}" }, recursive = true)
+            plan("/dev/pts", true, { "mount -t devpts devpts ${shellQuote(it.path)}" }, preCheck = "[ -d /dev/pts ]")
             if (config.hostRootAccess) {
                 val source = sharedStorage(root)
-                val target = guestTarget(root, "/sdcard", true, ::mountCommand)
-                mount(target, "mount -o rbind ${shellQuote(source.path)} ${shellQuote(target.path)}", recursive = true)
+                plan("/sdcard", true, { "mount -o rbind ${shellQuote(source.path)} ${shellQuote(it.path)}" }, recursive = true)
             }
             config.mounts.forEach { binding ->
                 val source = File(binding.source).canonicalFile
-                val target = guestTarget(root, binding.target, source.isDirectory, ::mountCommand)
-                mount(target, "mount -o bind ${shellQuote(source.path)} ${shellQuote(target.path)}", source.takeUnless { binding.readWrite })
+                plan(binding.target, source.isDirectory, { "mount -o bind ${shellQuote(source.path)} ${shellQuote(it.path)}" }, source.takeUnless { binding.readWrite })
             }
-            mountCommand(owned.joinToString(" && ") { "mountpoint -q ${shellQuote(it.target.path)}" } + " || { echo 'su 挂载命名空间不共享，无法安全运行 chroot' >&2; exit 1; }")
+            onProgress("挂载容器文件系统", null)
+            val previouslyOwned = owned.toList()
+            val previouslyOwnedTargets = previouslyOwned.map { it.target }.toSet()
+            val batchScript = buildString {
+                append("set -eu\ncd ").append(shellQuote(root.path)).append('\n')
+                for (item in planned) {
+                    if (item.target !in previouslyOwnedTargets) {
+                        val quoted = shellQuote(item.target.path)
+                        append("if mountpoint -q ").append(quoted).append("; then echo 'WAWLINK_MOUNT_OCCUPIED:挂载点已被其他程序占用' >&2; exit 124; fi\n")
+                    }
+                }
+                planned.forEachIndexed { index, item ->
+                    val quoted = shellQuote(item.target.path)
+                    item.preCheck?.let { append(it).append('\n') }
+                    append(guestTargetSnippet(item.guestPath, item.directory))
+                    val mountBody = buildString {
+                        if (item.recursive) {
+                            append(item.command).append(" || exit ${'$'}?\n")
+                            append(recursivePrivateCommand(item.target)).append('\n')
+                        } else {
+                            append(item.command).append('\n')
+                            append("mount --make-private ").append(quoted).append(if (paths.isAndroid) " || true\n" else "\n")
+                        }
+                        if (item.readOnlySource != null) {
+                            append("mount -o remount,bind,ro ").append(shellQuote(item.readOnlySource.path)).append(' ').append(quoted).append('\n')
+                            val mountpoint = mountInfoPath(item.target.canonicalPath)
+                            append("ro_ok=0; ro_tree=").append(shellQuote(mountpoint)).append('\n')
+                            append("ro_info=${'$'}(if command -v grep >/dev/null 2>&1; then cat /proc/self/mountinfo | grep -F -- \"${'$'}ro_tree\" || true; else cat /proc/self/mountinfo; fi)\n")
+                            append("while IFS=' ' read -r ro_id ro_parent ro_dev ro_root ro_point ro_opts ro_rest; do\n")
+                            append("  if [ \"${'$'}ro_point\" = \"${'$'}ro_tree\" ]; then case \",${'$'}ro_opts,\" in *,ro,*) ro_ok=1; break;; esac; fi\n")
+                            append("done <<WAWLINK_ROINFO\n${'$'}ro_info\nWAWLINK_ROINFO\n")
+                            append("[ \"${'$'}ro_ok\" = 1 ] || { printf 'WAWLINK_RO_UNCONFIRMED:%s\\n' ").append(index).append(" >&2; exit 123; }\n")
+                        }
+                    }
+                    if (item.target in previouslyOwnedTargets) {
+                        append("if ! mountpoint -q ").append(quoted).append("; then\n").append(mountBody).append("fi\n")
+                    } else {
+                        append(mountBody)
+                    }
+                }
+                append(planned.joinToString(" && ") { "mountpoint -q ${shellQuote(it.target.path)}" })
+                append(" || { echo 'su 挂载命名空间不共享，无法安全运行 chroot' >&2; exit 125; }\n")
+            }
+            for (item in planned) {
+                if (owned.none { it.target == item.target }) owned += OwnedMount(item.target, item.recursive)
+            }
+            try {
+                mountCommand(batchScript)
+            } catch (failure: Throwable) {
+                val message = failure.message.orEmpty()
+                if ("WAWLINK_MOUNT_OCCUPIED" in message) {
+                    owned.clear()
+                    owned.addAll(previouslyOwned)
+                    throw failure
+                }
+                val roMatch = Regex("WAWLINK_RO_UNCONFIRMED:([0-9]+)").find(message)
+                if (roMatch != null) {
+                    val failedTarget = planned[roMatch.groupValues[1].toInt()].target
+                    throw IllegalArgumentException("内核未确认只读绑定挂载：$failedTarget", failure)
+                }
+                throw failure
+            }
             onProgress("准备容器登录权限", null)
-            val user = loginIdentity(config, this::rootCommand)
+            val user = loginIdentity(config, this::rootCommand, resolvedRoot = root)
             if (config.ownershipMigrationDeferred && ownership?.physical == ContainerEngineType.PROOT) {
                 prepareMappedOwnership(config, root, loginHome(config, user))
-            } else prepareChrootOwnership(config, root, user.uid, user.gid, loginHome(config, user), ::mountCommand)
+            } else prepareChrootOwnership(config, root, user.uid, user.gid, loginHome(config, user), ::mountCommand, owned.map { it.target })
+            return root
         } catch (failure: Throwable) {
             try { unmount(config.id) } catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }
             throw failure
@@ -425,9 +542,6 @@ internal class RuntimeEngines(
         }.toList()
     }
 
-    private fun mountInfoPath(path: String): String = path.replace("\\", "\\134").replace(" ", "\\040")
-        .replace("\t", "\\011").replace("\n", "\\012")
-
     private fun recursivePrivateCommand(target: File): String {
         val quoted = shellQuote(target.path)
         // Android Toybox's rprivate sets MS_SLAVE, not MS_PRIVATE.
@@ -437,7 +551,7 @@ internal class RuntimeEngines(
             (
                 $isolate || exit ${'$'}?
                 tree=${shellQuote(mountInfoPath(target.path))}
-                info=${'$'}(cat /proc/self/mountinfo) || exit ${'$'}?
+                info=${'$'}(if command -v grep >/dev/null 2>&1; then cat /proc/self/mountinfo | grep -F -- "${'$'}tree" || true; else cat /proc/self/mountinfo; fi) || exit ${'$'}?
                 found=0
                 while IFS=' ' read -r id parent device source point options rest; do
                     case "${'$'}point" in
@@ -470,13 +584,14 @@ internal class RuntimeEngines(
         require(arguments.isNotEmpty() && arguments.none { '\u0000' in it }) { "容器启动参数无效" }
         require(cwd.startsWith('/') && '\u0000' !in cwd && !cwd.split('/').contains("..")) { "工作目录必须是容器内绝对路径" }
         val rootRunner = filesystemRootRunner(config)
-        if (config.engine == ContainerEngineType.CHROOT) {
-            require(hasOwnedMounts(config.id)) { "chroot 尚未完成系统挂载" }
-            // prepare already checked migration tools; this launch still validates Rootfs,
-            // current login identity, its actual mount namespace, and the Root PID handshake.
-        } else rootRunner?.let { RootfsOwnership.preflight(it) }
-        val root = validateRoot(config)
-        val user = loginIdentity(config, rootRunner)
+        val root = if (config.engine == ContainerEngineType.CHROOT) {
+            val ownership = requireNotNull(ownedMounts[config.id]) { "chroot 尚未完成系统挂载" }
+            require(ownership.mounts.isNotEmpty()) { "chroot 尚未完成系统挂载" }
+            ownership.root
+        } else {
+            validateRoot(config)
+        }
+        val user = loginIdentity(config, rootRunner, resolvedRoot = root)
         val env = linkedMapOf("HOME" to loginHome(config, user), "USER" to user.name, "LOGNAME" to user.name, "TERM" to "xterm-256color", "LANG" to "C.UTF-8", "PATH" to "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
         env.putAll(config.environment)
         environment.forEach { (key, value) -> require(key.matches(Regex("[A-Za-z_][A-Za-z0-9_]*")) && '\u0000' !in value) { "进程环境变量无效：$key" }; env[key] = value }
@@ -516,8 +631,8 @@ internal class RuntimeEngines(
                     { printf '%s\n' "${'$'}${'$'}"; cat /proc/${'$'}${'$'}/stat; } > ${shellQuote(identityFile.path)} || exit
                     tries=0
                     while [ ! -f $acknowledgement ]; do
-                        tries=${'$'}((tries + 1)); [ "${'$'}tries" -le 100 ] || exit 125
-                        sleep 0.1
+                        tries=${'$'}((tries + 1)); [ "${'$'}tries" -le 500 ] || exit 125
+                        sleep 0.02
                     done
                     rm -f $acknowledgement
                 """.trimIndent() + "\n"
@@ -604,7 +719,7 @@ internal class RuntimeEngines(
     private enum class RootCommandStage(val label: String, val timeout: Long = 45, val maxOutputBytes: Int = 4 * 1024 * 1024) {
         OWNERSHIP_SCAN("属主扫描", 300, 256 * 1024 * 1024),
         SIZE_SCAN("Rootfs体积扫描", 300, 256 * 1024 * 1024),
-        OWNERSHIP_MIGRATION("属主迁移"),
+        OWNERSHIP_MIGRATION("属主迁移", 300),
         PERMISSION_CHECK("Root权限检查"),
         PROCESS("进程身份或信号", 10),
         MOUNT("挂载"),

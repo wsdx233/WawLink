@@ -9,7 +9,14 @@ import java.io.OutputStream
 
 /** Only full migration/archive reads retain entries; ordinary queries and edits stream past them. */
 internal object RootfsOwnershipJson {
-    data class Status(val version: Int, val physical: ContainerEngineType, val origin: String, val pending: Boolean)
+    data class Status(
+        val version: Int,
+        val physical: ContainerEngineType,
+        val origin: String,
+        val pending: Boolean,
+        val pendingFrom: ContainerEngineType? = null,
+        val pendingTo: ContainerEngineType? = null,
+    )
     data class Document(val status: Status, val entries: Map<String, LogicalOwner>?, val migration: OwnershipMigration?, val owner: LogicalOwner?)
 
     fun validPath(path: String): Boolean {
@@ -156,7 +163,7 @@ internal object RootfsOwnershipJson {
             require(hasEntries && reader.peek() == JsonToken.END_DOCUMENT) { "逻辑属主清单不完整或包含多余内容" }
             writer?.endObject()?.flush()
         }
-        return Document(Status(version, physical, origin, migration != null), entries, migration, owner)
+        return Document(Status(version, physical, origin, migration != null, migration?.from, migration?.to), entries, migration, owner)
     }
 
     private fun readMigration(reader: JsonReader, writer: JsonWriter?, retain: Boolean): OwnershipMigration? {

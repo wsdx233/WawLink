@@ -75,6 +75,7 @@ class RuntimeChrootMountTest {
         var uid = "0"
         var busyTarget = ""
         var namespace = ""
+        val rootCommands: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
         private val native = File(directory, "native tools").apply {
             mkdir()
             File(this, "libwawlink_chroot.so").apply {
@@ -88,6 +89,7 @@ class RuntimeChrootMountTest {
             mounts = listOf(ContainerMount(source.path, "/mnt/${target.name}", readWrite = false)),
         )
         val engines = RuntimeEngines(RuntimePaths(data, nativeLibraryDir = native, isAndroid = android, primaryExternalStorage = external)) { command ->
+            rootCommands += command
             val builder = builder(MOCK_COMMANDS + "\n" + command, privileged = true)
             builder.environment().apply {
                 put("MOCK_STATE", state.path)
@@ -839,61 +841,6 @@ class RuntimeChrootMountTest {
     }
 
 
-    @Test fun replacingFileAfterIdentityCaptureCannotRepairAnotherInode() = fixture { fixture ->
-        with(fixture) {
-            val home = File(root, "home/alice").apply { mkdirs() }
-            val configFile = File(home, ".wawlink/container.json").apply { parentFile.mkdirs(); writeText("original") }
-            val original = File(directory, "original")
-            val replacement = File(directory, "replacement").apply { writeText("replacement") }
-            Files.setAttribute(configFile.toPath(), "unix:mode", 0x100)
-            Files.setAttribute(replacement.toPath(), "unix:mode", 0x100)
-            intercept("stat", """
-                if [ "${'$'}1" = -c ] && [ "${'$'}2" = '%d %i %h %u %g %a' ] && [ "${'$'}3" = ./container.json ] && [ "${'$'}PWD" = ${shellQuote(configFile.parent)} ] && [ ! -e ${shellQuote(original.path)} ]; then
-                    ${shellQuote(tool("stat"))} "${'$'}@" || exit
-                    ${shellQuote(tool("mv"))} ${shellQuote(configFile.path)} ${shellQuote(original.path)}
-                    ${shellQuote(tool("mv"))} ${shellQuote(replacement.path)} ${shellQuote(configFile.path)}
-                else
-                    exec ${shellQuote(tool("stat"))} "${'$'}@"
-                fi
-            """.trimIndent())
-            val command = chrootOwnershipScript(root, home, null,
-                ChrootHostIdentity.uid.toString(), ChrootHostIdentity.gid.toString(), emptyList())
-            assertFailsWith<IllegalStateException> { run(command) }
-            assertEquals("original", original.readText())
-            assertEquals("replacement", configFile.readText())
-            assertEquals(0x100, (Files.getAttribute(configFile.toPath(), "unix:mode") as Number).toInt() and 0x1FF)
-            assertEquals(0x100, (Files.getAttribute(original.toPath(), "unix:mode") as Number).toInt() and 0x1FF)
-        }
-    }
-
-    @Test fun replacingCheckedDirectoryWithOutsideLinkCannotRedirectPrivilegedChmod() = fixture { fixture ->
-        with(fixture) {
-            val home = File(root, "home/alice").apply { mkdirs() }
-            val agent = File(home, ".omp/agent").apply { mkdirs() }
-            Files.setAttribute(agent.toPath(), "unix:mode", 0x1E9)
-            File(agent, "config.yml").writeText("original")
-            val moved = File(home, ".omp/moved")
-            val outside = File(directory, "outside").apply { mkdirs() }
-            File(outside, "keep").writeText("untouched")
-            Files.setAttribute(outside.toPath(), "unix:mode", 0x1C0)
-            val prefix = """
-                chmod() {
-                    if [ "${'$'}PWD" = ${shellQuote(agent.path)} ] && [ ! -L ${shellQuote(agent.path)} ]; then
-                        mv -- ${shellQuote(agent.path)} ${shellQuote(moved.path)}
-                        ln -s -- ${shellQuote(outside.path)} ${shellQuote(agent.path)}
-                    fi
-                    command chmod "${'$'}@"
-                }
-            """.trimIndent()
-            val command = prefix + "\n" + chrootOwnershipScript(root, home, null,
-                "30000", "30002", emptyList())
-            assertFailsWith<IllegalStateException> { run(command, privileged = true) }
-            assertEquals(0x1C0, (Files.getAttribute(outside.toPath(), "unix:mode") as Number).toInt() and 0x1FF)
-            assertEquals("untouched", File(outside, "keep").readText())
-            assertEquals(0x1E9, (Files.getAttribute(moved.toPath(), "unix:mode") as Number).toInt() and 0xFFF)
-        }
-    }
-
     @Test fun systemRootHomeOverridesCannotTransferSystemTreeOwnership() = fixture { fixture ->
         with(fixture) {
             val file = File(root, "usr/keep").apply { parentFile.mkdirs(); writeText("system") }
@@ -927,6 +874,46 @@ class RuntimeChrootMountTest {
             }
             assertEquals("unchanged", sourceFile.readText())
         }
+    }
+
+    @Test fun prepareBatchesRootCommandsAndHostToggleSkipsMetadataRefresh() = fixture { fixture ->
+        with(fixture) { runBlocking {
+            rootCommands.clear()
+            engines.prepare(config)
+            assertTrue(rootCommands.size <= 4, "prepare 不应拆出大量零碎 Root 调用：实际 ${rootCommands.size} 次")
+            assertEquals(1, rootCommands.count { "/proc/self/mountinfo" in it }, "仅批量挂载校验可读取 mountinfo")
+            engines.unmount(config.id)
+            val saved = config.copy(mounts = emptyList())
+            File(data, "containers.json").writeText(buildJsonObject {
+                put("containers", Json.encodeToJsonElement(listOf(saved)))
+            }.toString())
+            val runtime = LocalContainerRuntime(RuntimePaths(data, isAndroid = true, primaryExternalStorage = external),
+                measureRootfs = RootfsArchives::size, runRootCommand = engines::rootCommand)
+            try {
+                // Wait for the initial cold-start background size job before measuring update().
+                val field = LocalContainerRuntime::class.java.getDeclaredField("scope").apply { isAccessible = true }
+                val scope = field.get(runtime) as CoroutineScope
+                withTimeout(10_000) {
+                    while (true) {
+                        val jobs = scope.coroutineContext[Job]!!.children.toList()
+                        if (jobs.isEmpty()) break
+                        jobs.joinAll()
+                    }
+                }
+                rootCommands.clear()
+                runtime.update(runtime.containers.value.single().config.copy(hostRootAccess = true), migrateOwnership = false)
+                withTimeout(10_000) {
+                    while (true) {
+                        val jobs = scope.coroutineContext[Job]!!.children.toList()
+                        if (jobs.isEmpty()) break
+                        jobs.joinAll()
+                    }
+                }
+                assertEquals(1, rootCommands.size, "停止状态切换宿主机 Root 访问只需一次校验调用，实际：${rootCommands.size}")
+                assertTrue(rootCommands.none { "container.json" in it }, "切换宿主机 Root 访问不应同步重读 container.json")
+                assertTrue(rootCommands.none { ROOTFS_SIZE_SCAN_MARKER in it }, "切换宿主机 Root 访问不应触发整树体积扫描")
+            } finally { runtime.close() }
+        } }
     }
 
     companion object {

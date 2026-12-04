@@ -10,7 +10,7 @@ internal fun synchronizeHostExec(
     rootCommand: (String) -> String,
 ) {
     val file = File(root, "usr/local/bin/host-exec")
-    val files = RootfsHostFiles(config, rootCommand)
+    val files = RootfsHostFiles(config, root, rootCommand)
     val expected = HOST_EXEC_SCRIPT.toByteArray(Charsets.UTF_8)
     val previous = files.read(file)
     if (previous != null && !previous.contentEquals(expected)) {

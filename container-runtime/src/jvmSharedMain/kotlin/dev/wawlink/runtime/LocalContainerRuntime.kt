@@ -134,9 +134,9 @@ class LocalContainerRuntime internal constructor(
             }
         }
         configurations.values.toList().forEach { config ->
-            try { engines.validateRoot(config) }
-            catch (failure: Exception) { errors[config.id] = "rootfs 不可访问：${failure.message}" }
-            refreshMetadata(config)
+            val root = try { engines.validateRoot(config) }
+            catch (failure: Exception) { errors[config.id] = "rootfs 不可访问：${failure.message}"; null }
+            refreshMetadata(config, validatedRoot = root)
         }
         publish()
         scope.launch { mutex.withLock { if (!closing && !closed) configurations.values.forEach(::scheduleSize) } }
@@ -199,9 +199,13 @@ class LocalContainerRuntime internal constructor(
     }
     private fun publish() {
         _containers.value = configurations.values.map {
+            val ownership = runCatching { RootfsOwnership.status(File(it.rootfsPath)) }.getOrNull()
             ContainerInfo(it, keepers[it.id]?.let { keeper -> !keeper.stopping && keeper.isAlive } == true,
                 sizes[it.id] ?: 0, errors[it.id] ?: dnsErrors[it.id], runGenerations[it.id] ?: 0,
-                metadataErrors[it.id], stopGenerations[it.id] ?: 0)
+                metadataErrors[it.id], stopGenerations[it.id] ?: 0,
+                ownershipMigrationPending = ownership?.pending == true,
+                ownershipMigrationFrom = ownership?.pendingFrom,
+                ownershipMigrationTarget = ownership?.pendingTo)
         }
     }
     private fun persist() {
@@ -217,8 +221,8 @@ class LocalContainerRuntime internal constructor(
     }
 
     /** Metadata failures are independent of engine/config repair and never start a guest. */
-    private fun refreshMetadata(config: ContainerConfig): ContainerMetadataSnapshot? = try {
-        metadataStore.read(config).also { snapshot ->
+    private fun refreshMetadata(config: ContainerConfig, validatedRoot: File? = null): ContainerMetadataSnapshot? = try {
+        metadataStore.read(config, validatedRoot).also { snapshot ->
             configurations[config.id] = config.copy(metadata = snapshot.value)
             metadataErrors.remove(config.id)
         }
@@ -248,13 +252,16 @@ class LocalContainerRuntime internal constructor(
         snapshot
     } }
 
-    private fun updateDns(config: ContainerConfig, content: String) {
+    private fun updateDns(config: ContainerConfig, content: String, validatedRoot: File? = null) {
         try {
             val overridden = config.mounts.any { mount ->
                 val target = mount.target.trimEnd('/')
                 target == "/etc" || target == "/etc/resolv.conf"
             }
-            if (!overridden) RuntimeDns.update(engines.validateRoot(config), content, config, engines::rootCommand)
+            if (!overridden) {
+                val root = validatedRoot ?: engines.validateRoot(config)
+                RuntimeDns.update(root, content, config, resolvedRoot = true, rootCommand = engines::rootCommand)
+            }
             if (dnsErrors.remove(config.id) != null) publish()
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
@@ -337,17 +344,17 @@ class LocalContainerRuntime internal constructor(
         val config = config(id)
         RootfsOwnership.requireStable(config)
         if (keepers[id]?.let { !it.stopping && it.isAlive } == true) return
-        paths.resolvConf?.value?.let { updateDns(config, it) }
         val report = progressReporter(id, config.displayName)
         var prepared = false
         try {
             if (keepers.containsKey(id) || processes[id].orEmpty().isNotEmpty() || engines.hasOwnedMounts(id)) {
                 stopLocked(id, intentional = false)
             }
-            engines.prepare(config, report)
+            val root = engines.prepare(config, report)
             prepared = true
+            paths.resolvConf?.value?.let { updateDns(config, it, validatedRoot = root) }
             if (config.engine == ContainerEngineType.PROOT || config.engine == ContainerEngineType.PROROOT) {
-                RuntimeIdentity.update(engines.validateRoot(config), RuntimeIdentity.hostSupplementaryGroupIds(File("/proc/self/status").readText(Charsets.UTF_8)), config = config)
+                RuntimeIdentity.update(root, RuntimeIdentity.hostSupplementaryGroupIds(File("/proc/self/status").readText(Charsets.UTF_8)), config = config)
             }
             val workspace = File(config.rootfsPath, "workspace")
             require(workspace.canonicalFile.toPath().startsWith(File(config.rootfsPath).canonicalFile.toPath())) { "工作区路径越界" }
@@ -362,7 +369,7 @@ class LocalContainerRuntime internal constructor(
             check(health.exitValue() == 0) { "容器引擎启动失败：${output.trim()}" }
             currentCoroutineContext().ensureActive()
             report("启动容器服务", null)
-            val keeper = launchLocked(config, listOf("/bin/sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait \$!; done"), "/", emptyMap(), true, true)
+            val keeper = launchLocked(config, listOf("/bin/sh", "-c", "trap 'kill \"\$child\" 2>/dev/null; wait \"\$child\" 2>/dev/null; exit 0' TERM INT; while :; do sleep 3600 & child=\$!; wait \"\$child\"; done"), "/", emptyMap(), true, true)
             keepers[id] = keeper
             runGenerations[id] = ++nextRunGeneration
             errors.remove(id)
@@ -430,14 +437,17 @@ class LocalContainerRuntime internal constructor(
         fun signal(force: Boolean) {
             if (!asRoot) owned.forEach { attempt { it.terminateFallback(force) } }
             attempt { signalIdentities(owned.flatMap { it.liveIdentities() }.distinct().asReversed(), asRoot, force) }
+            owned.forEach { it.invalidateSnapshot() }
         }
         signal(false)
         attempt { waitForTrackedExit(owned, termSeconds) }
-        attempt {
-            owned.forEach { it.refreshDescendants() }
-            signal(true)
+        if (owned.any { it.hasLiveProcesses() }) {
+            attempt {
+                owned.forEach { it.refreshDescendants() }
+                signal(true)
+            }
+            attempt { waitForTrackedExit(owned, 2) }
         }
-        attempt { waitForTrackedExit(owned, 2) }
         if (asRoot) {
             for (force in listOf(false, true)) {
                 val launchers = try {
@@ -448,11 +458,12 @@ class LocalContainerRuntime internal constructor(
                 }
                 if (launchers.isEmpty()) break
                 attempt { signalIdentities(launchers, asRoot = true, force = force) }
+                owned.forEach { it.invalidateSnapshot() }
                 attempt { waitForTrackedExit(owned, 2) }
             }
         }
         owned.forEach { tracked -> attempt {
-            tracked.refreshDescendants()
+            if (tracked.hasLiveProcesses()) tracked.refreshDescendants()
             if (!tracked.hasLiveProcesses()) tracked.terminal?.close()
         } }
         return failure
@@ -530,9 +541,14 @@ class LocalContainerRuntime internal constructor(
                 revokeHostRootAccess(previous, target)
                 val operation = mutex.withLock { rootfsOperations.getValue(config.id) }
                 val context = currentCoroutineContext()
-                RootfsOwnership.migrate(previous, target, engines::rootCommand, report) {
-                    context.ensureActive()
-                    check(!closing && !closed && !wasInterrupted(config.id, operation.stopGeneration)) { "容器已停止或关闭；属主迁移已保留，可重新保存目标引擎继续" }
+                try {
+                    RootfsOwnership.migrate(previous, target, engines::rootCommand, report) {
+                        context.ensureActive()
+                        check(!closing && !closed && !wasInterrupted(config.id, operation.stopGeneration)) { "容器已停止或关闭；属主迁移已保留，可继续迁移或切回原引擎" }
+                    }
+                } catch (failure: Throwable) {
+                    withContext(NonCancellable) { mutex.withLock { publish() } }
+                    throw failure
                 }
                 withContext(NonCancellable) { mutex.withLock {
                     ensureOpen()
@@ -582,8 +598,16 @@ class LocalContainerRuntime internal constructor(
             configurations.clear(); configurations.putAll(before)
             throw failure
         }
-        refreshMetadata(configurations.getValue(config.id))
-        scheduleSize(configurations.getValue(config.id))
+        val current = configurations.getValue(config.id)
+        val metadataLocationChanged = current.user != previous.user ||
+            current.environment["HOME"] != previous.environment["HOME"] ||
+            current.engine != previous.engine ||
+            current.rootfsPath != previous.rootfsPath ||
+            metadataErrors.containsKey(config.id)
+        if (metadataLocationChanged) refreshMetadata(current)
+        if (current.engine != previous.engine || current.mounts != previous.mounts || current.rootfsPath != previous.rootfsPath) {
+            scheduleSize(current)
+        }
         publish()
     }
 
@@ -1283,10 +1307,15 @@ class LocalContainerRuntime internal constructor(
         }
         scope.launch {
             try {
-                while (!tracked.stopping) {
-                    tracked.refreshDescendants()
-                    if (if (keeper) !tracked.isAlive else !tracked.hasLiveProcesses()) break
-                    delay(300)
+                if (keeper || root) {
+                    // Blocking waitFor avoids spawning periodic su/proc polls for live chroot processes.
+                    tracked.awaitExit()
+                } else {
+                    while (!tracked.stopping) {
+                        tracked.refreshDescendants()
+                        if (!tracked.hasLiveProcesses()) break
+                        delay(300)
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1819,6 +1848,10 @@ internal class TrackedProcess(
         } while (changed)
         rootLive = accepted.filter { val state = snapshot[it]?.state; state != "Z" && state != "X" }
         snapshotTime = now
+    }
+
+    @Synchronized fun invalidateSnapshot() {
+        snapshotTime = 0L
     }
 
     @Synchronized fun livePids(): List<Long> {

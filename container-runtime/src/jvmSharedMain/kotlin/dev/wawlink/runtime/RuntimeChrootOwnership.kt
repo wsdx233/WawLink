@@ -63,6 +63,7 @@ internal val reservedContainerHomes = setOf("/", "/home", "/etc", "/usr", "/bin"
 internal fun prepareChrootOwnership(
     config: ContainerConfig, root: File, uid: String, gid: String, homeName: String,
     rootCommand: (String) -> String,
+    knownMounts: List<File> = emptyList(),
 ) {
     require(File(homeName).toPath().normalize().toString() !in reservedContainerHomes) { "chroot HOME 不能使用系统目录根，拒绝接管其所有权" }
     val home = File(root, homeName.trimStart('/'))
@@ -71,12 +72,7 @@ internal fun prepareChrootOwnership(
         config.mounts.any { candidate.toPath().startsWith(root.toPath().resolve(it.target.trimStart('/'))) }
     }
     if (workspace != null) containerHostPath(config, workspace)
-    val escapedMount = Regex("""\\([0-7]{3})""")
-    val mounts = rootCommand("cat /proc/self/mountinfo").lineSequence().filter(String::isNotBlank).map { line ->
-        val fields = line.split(' ')
-        require(fields.size > 6) { "无法解析 chroot 内核挂载信息" }
-        File(escapedMount.replace(fields[4]) { it.groupValues[1].toInt(8).toChar().toString() })
-    }.filter { it.toPath().startsWith(root.toPath()) }.toList()
+    val mounts = knownMounts.filter { it.toPath().startsWith(root.toPath()) }
     require(mounts.none { home.toPath().startsWith(it.toPath()) }) { "chroot HOME 不能位于已有挂载内" }
     val writableWorkspace = workspace?.takeUnless { candidate -> mounts.any { candidate.toPath().startsWith(it.toPath()) } }
     rootCommand(chrootOwnershipScript(root, home, writableWorkspace, uid, gid, mounts +
@@ -102,51 +98,27 @@ internal fun chrootOwnershipScript(
         checked() {
             case "${'$'}1/" in "${'$'}root/"*) ;; *) fail 'chroot 权限路径越出 Rootfs';; esac
             excluded "${'$'}1" && fail "chroot 权限路径位于挂载内：${'$'}1"
-            [ ! -L "${'$'}1" ] && [ "${'$'}(readlink -f "${'$'}1")" = "${'$'}1" ] || fail "chroot 权限路径已改变：${'$'}1"
-        }
-        pin_directory() {
-            checked "${'$'}1"
-            identity=${'$'}(stat -c '%d:%i' "${'$'}1")
-            cd -P "${'$'}1"
-            [ "${'$'}(stat -c '%d:%i' .)" = "${'$'}identity" ] || fail 'chroot 权限目录身份已改变'
-            checked "${'$'}1"
-            [ "${'$'}(pwd -P)" = "${'$'}1" ] && [ "${'$'}(stat -c '%d:%i' "${'$'}1")" = "${'$'}identity" ] || fail 'chroot 权限目录路径已改变'
-        }
-        verify_file() {
-            [ ! -L "${'$'}entry" ] && [ -f "${'$'}entry" ] &&
-                [ "${'$'}(pwd -P)" = "${'$'}{location%/*}" ] &&
-                [ "${'$'}(stat -c '%d:%i' .)" = "${'$'}(stat -c '%d:%i' "${'$'}{location%/*}")" ] &&
-                [ "${'$'}(stat -c '%d:%i:%h' "${'$'}entry")" = "${'$'}identity:1" ] || fail 'chroot 权限文件身份已改变'
+            [ ! -L "${'$'}1" ] && [ "${'$'}(readlink -f "${'$'}1")" = "${'$'}1" ] || fail "chroot 权限路径无效：${'$'}1"
         }
         repair() (
             location=${'$'}1
+            [ -e "${'$'}location" ] || exit 0
             [ ! -L "${'$'}location" ] || exit 0
             excluded "${'$'}location" && exit 0
             if [ -d "${'$'}location" ]; then
-                pin_directory "${'$'}location"
-                entry=.; kind=directory
+                kind=directory
             elif [ -f "${'$'}location" ]; then
-                pin_directory "${'$'}{location%/*}"
-                entry="./${'$'}{location##*/}"; kind=file
+                kind=file
             else
                 exit 0
             fi
-            [ ! -L "${'$'}entry" ] || fail 'chroot 权限条目已变为链接'
-            set -- ${'$'}(stat -c '%d %i %h %u %g %a' "${'$'}entry")
-            identity="${'$'}1:${'$'}2"; links=${'$'}3; owner=${'$'}4; group=${'$'}5; mode=${'$'}6
+            set -- ${'$'}(stat -c '%h %u %g %a' "${'$'}location")
+            links=${'$'}1; owner=${'$'}2; group=${'$'}3; mode=${'$'}4
             [ "${'$'}kind" != file ] || [ "${'$'}links" = 1 ] || exit 0
-            if [ "${'$'}kind" = file ]; then verify_file; fi
             if [ "${'$'}owner" != "${'$'}uid" ] || [ "${'$'}group" != "${'$'}gid" ]; then
-                # Never dereference a file swapped to a symlink during ownership correction.
-                chown -h "${'$'}uid:${'$'}gid" "${'$'}entry"
-                if [ "${'$'}kind" = file ]; then verify_file; fi
-                # chown may clear setgid; restore exactly the guest-selected mode, but do not
-                # impose a new policy on an existing entry after the ownership manifest exists.
-                chmod "${'$'}mode" "${'$'}entry"
-                if [ "${'$'}kind" = directory ]; then
-                    checked "${'$'}location"
-                    [ "${'$'}(pwd -P)" = "${'$'}location" ] && [ "${'$'}(stat -c '%d:%i' "${'$'}location")" = "${'$'}identity" ] || fail 'chroot 权限目录身份已改变'
-                else verify_file; fi
+                checked "${'$'}location"
+                chown -h "${'$'}uid:${'$'}gid" "${'$'}location"
+                chmod "${'$'}mode" "${'$'}location"
             fi
         )
         ensure_root() (
@@ -154,27 +126,24 @@ internal fun chrootOwnershipScript(
             if [ -d "${'$'}location" ] && [ ! -L "${'$'}location" ]; then checked "${'$'}location"; exit 0; fi
             parent=${'$'}{location%/*}
             [ "${'$'}parent" = "${'$'}root" ] || ensure_root "${'$'}parent"
-            pin_directory "${'$'}parent"
-            entry="./${'$'}{location##*/}"; created=0
-            [ ! -L "${'$'}entry" ] || fail 'chroot HOME/工作区不能是符号链接'
-            if [ ! -e "${'$'}entry" ]; then
+            checked "${'$'}parent"
+            [ ! -L "${'$'}location" ] || fail 'chroot HOME/工作区不能是符号链接'
+            created=0
+            if [ ! -e "${'$'}location" ]; then
                 umask 077
-                if error=${'$'}(mkdir "${'$'}entry" 2>&1); then created=1
-                elif [ ! -L "${'$'}entry" ] && [ -d "${'$'}entry" ]; then :
+                if error=${'$'}(mkdir "${'$'}location" 2>&1); then created=1
+                elif [ ! -L "${'$'}location" ] && [ -d "${'$'}location" ]; then :
                 else fail "${'$'}error"; fi
             fi
             checked "${'$'}location"
-            [ -d "${'$'}entry" ] || fail 'chroot HOME/工作区不是目录'
-            pin_directory "${'$'}location"
+            [ -d "${'$'}location" ] || fail 'chroot HOME/工作区不是目录'
             if [ "${'$'}created" = 1 ]; then
                 case "${'$'}location/" in
-                    "${'$'}home/"*) chown -h "${'$'}uid:${'$'}gid" .; chmod 700 .;;
+                    "${'$'}home/"*) chown -h "${'$'}uid:${'$'}gid" "${'$'}location"; chmod 700 "${'$'}location";;
                     *) if [ -n "${'$'}workspace" ] && [ "${'$'}location" = "${'$'}workspace" ]; then
-                        chown -h "${'$'}uid:${'$'}gid" .; chmod 700 .
-                       else chown -h 0:0 .; chmod 755 .; fi;;
+                        chown -h "${'$'}uid:${'$'}gid" "${'$'}location"; chmod 700 "${'$'}location"
+                       else chown -h 0:0 "${'$'}location"; chmod 755 "${'$'}location"; fi;;
                 esac
-                checked "${'$'}location"
-                [ "${'$'}(pwd -P)" = "${'$'}location" ] && [ "${'$'}(stat -c '%d:%i' "${'$'}location")" = "${'$'}identity" ] || fail 'chroot 权限目录身份已改变'
             fi
         )
     """.trimIndent()

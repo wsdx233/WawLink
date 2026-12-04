@@ -56,7 +56,7 @@ internal object ChrootProcessCleanup {
             }
             read_root() {
                 # A sentinel preserves literal trailing newlines through command substitution.
-                actual=${'$'}(readlink "${'$'}proc/${'$'}pid/root" 2>/dev/null && printf '.') || return 1
+                actual=${'$'}(readlink "${'$'}proc/${'$'}pid/root" 2>/dev/null && printf '.') || return 2
                 actual=${'$'}{actual%.}
                 # readlink appends exactly one newline; do not strip path whitespace/backslashes.
                 actual=${'$'}{actual%?}
@@ -83,13 +83,17 @@ internal object ChrootProcessCleanup {
                 pid=${'$'}{identity%%:*}
                 expected=${'$'}{identity#*:}
                 read_stat || return 1
-                [ "${'$'}start" = "${'$'}expected" ] || fail "PID 身份已变化 ${'$'}pid"
-                read_root || {
+                [ "${'$'}start" = "${'$'}expected" ] || return 1
+                root_status=0
+                read_root || root_status=${'$'}?
+                if [ "${'$'}root_status" = 2 ]; then
                     read_stat || return 1
-                    fail "root 已变化或不可读取（Root/SELinux）PID ${'$'}pid"
-                }
+                    [ "${'$'}start" = "${'$'}expected" ] || return 1
+                    fail "root 不可读取（Root/SELinux）PID ${'$'}pid"
+                fi
+                [ "${'$'}root_status" = 0 ] || return 1
                 read_stat || return 1
-                [ "${'$'}start" = "${'$'}expected" ] || fail "PID 身份已变化 ${'$'}pid"
+                [ "${'$'}start" = "${'$'}expected" ] || return 1
             }
             signal_all() {
                 for identity in ${'$'}candidates; do

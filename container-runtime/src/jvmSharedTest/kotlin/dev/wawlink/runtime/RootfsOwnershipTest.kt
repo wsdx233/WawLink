@@ -334,18 +334,46 @@ class RootfsOwnershipTest {
         }
     }
 
-    @Test fun interruptedMutationKeepsJournalAndCanResumeWithoutReinferringIds() {
+    @Test fun interruptedMutationResumesAfterFilesystemChangesAndCanRollBack() {
         Fixture().use { f ->
             f.put("home/alice/file")
+            val transient = f.put("tmp/removed-later")
             val target = f.config.copy(engine = ContainerEngineType.CHROOT)
             f.failMutation = true
             assertFailsWith<IllegalStateException> { RootfsOwnership.migrate(f.config, target, f::run) }
             assertNotNull(RootfsOwnership.load(f.root)!!.pending)
             assertFailsWith<IllegalStateException> { RootfsOwnership.requireStable(f.config) }
+            // Files added/removed/replaced during interruption must never brick resumption or rollback.
+            assertTrue(transient.delete())
+            f.put("home/alice/added-after-interruption")
+            f.failMutation = false
+            // Roll back to original engine cleanly.
+            RootfsOwnership.migrate(f.config, f.config, f::run)
+            assertNull(RootfsOwnership.load(f.root)!!.pending)
+            assertEquals(ContainerEngineType.PROOT, RootfsOwnership.load(f.root)!!.physical)
+            assertEquals("${ChrootHostIdentity.uid}:${ChrootHostIdentity.gid}", f.owner("home/alice/file").substringBeforeLast(':'))
+            // Forward migration still preserves logical owners for both original and added files.
+            f.failMutation = true
+            assertFailsWith<IllegalStateException> { RootfsOwnership.migrate(f.config, target, f::run) }
+            f.put("home/alice/second-addition")
             f.failMutation = false
             RootfsOwnership.migrate(f.config, target, f::run)
             assertNull(RootfsOwnership.load(f.root)!!.pending)
+            assertEquals(ContainerEngineType.CHROOT, RootfsOwnership.load(f.root)!!.physical)
             assertEquals("1001:1002", f.owner("home/alice/file").substringBeforeLast(':'))
+            assertEquals("1001:1002", f.owner("home/alice/added-after-interruption").substringBeforeLast(':'))
+            assertEquals("1001:1002", f.owner("home/alice/second-addition").substringBeforeLast(':'))
+        }
+    }
+
+    @Test fun inRootfsHardlinksWithDifferentHeuristicRulesReconcileCleanly() {
+        Fixture().use { f ->
+            val file = f.put("home/alice/shared", "shared")
+            Files.createLink(File(f.root, "opt/shared-alias").apply { parentFile.mkdirs() }.toPath(), file.toPath())
+            val target = f.config.copy(engine = ContainerEngineType.CHROOT)
+            RootfsOwnership.migrate(f.config, target, f::run)
+            assertEquals("1001:1002", f.owner("home/alice/shared").substringBeforeLast(':'))
+            assertEquals("1001:1002", f.owner("opt/shared-alias").substringBeforeLast(':'))
         }
     }
 

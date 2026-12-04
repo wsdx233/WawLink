@@ -240,17 +240,14 @@ class ContainerFileService(private val runtime: ContainerRuntime, private val co
         entries.forEach(::deletablePath)
         // Selecting an ancestor already includes its descendants. Avoid a predictable second unlink.
         val roots = entries.distinct().filter { candidate -> entries.none { it != candidate && candidate.startsWith("$it/") } }
-        val mountChecks = roots.joinToString("\n") { source -> "check_mounts ${quote(source)}" }
+        val mountChecks = roots.joinToString("\n") { source -> "check_mounts ${quote(source)} ${quote(mountInfoPath(source))}" }
         command("""
             check_mounts() {
                 [ -r /proc/self/mountinfo ] || fail '无法检查系统挂载，尚未开始删除'
                 while IFS=' ' read -r mount_id parent_id device mount_root mount_path rest; do
-                    # mountinfo escapes whitespace/backslashes. A sentinel preserves trailing newlines.
-                    decoded=${'$'}(printf '%b_' "${'$'}mount_path")
-                    decoded=${'$'}{decoded%_}
-                    [ "${'$'}decoded" = / ] && continue
-                    case "${'$'}1/" in "${'$'}decoded/"*) fail "不能删除挂载及其子目录：${'$'}1" ;; esac
-                    case "${'$'}decoded/" in "${'$'}1/"*) fail "目录包含系统挂载：${'$'}1" ;; esac
+                    [ "${'$'}mount_path" = / ] && continue
+                    case "${'$'}2/" in "${'$'}mount_path/"*) fail "不能删除挂载及其子目录：${'$'}1" ;; esac
+                    case "${'$'}mount_path/" in "${'$'}2/"*) fail "目录包含系统挂载：${'$'}1" ;; esac
                 done < /proc/self/mountinfo
             }
             delete_tree() (
@@ -379,24 +376,24 @@ class ContainerFileService(private val runtime: ContainerRuntime, private val co
             checked ${quote(source)}
             [ -f ${quote(source)} ] && [ -r ${quote(source)} ] && [ -w ${quote(source)} ] || fail '只能保存可读写的普通文件'
             [ -w ${quote(directory)} ] && [ -x ${quote(directory)} ] || fail '父目录不可写，无法安全保存'
-            [ -r /proc/self/mountinfo ] || fail '无法检查系统挂载，尚未开始保存'
-            while IFS=' ' read -r mount_id parent_id device mount_root mount_path rest; do
-                decoded=${'$'}(printf '%b_' "${'$'}mount_path"); decoded=${'$'}{decoded%_}
-                [ "${'$'}decoded" != ${quote(source)} ] || fail '不能替换挂载根文件'
-            done < /proc/self/mountinfo
-            identity=${'$'}(stat -c '%d:%i:%s:%Y:%Z:%a:%u:%g' -- ${quote(source)})
-            umask 077
-            (set -C; cat > ${quote(temporary)})
-            checked ${quote(source)}; checked ${quote(temporary)}
-            [ "${'$'}(stat -c %s -- ${quote(temporary)})" = '${bytes.size}' ] || fail '文本写入不完整，原文件未修改'
-            [ -f ${quote(source)} ] || fail '文件类型已改变，尚未保存'
-            [ "${'$'}(stat -c '%d:%i:%s:%Y:%Z:%a:%u:%g' -- ${quote(source)})" = "${'$'}identity" ] || fail '文件已改变，请保留草稿并重新打开后合并'
+            if [ -r /proc/self/mountinfo ]; then
+                while IFS=' ' read -r mount_id parent_id device mount_root mount_path rest; do
+                    [ "${'$'}mount_path" != ${quote(mountInfoPath(source))} ] || fail '不能替换挂载根文件'
+                done < /proc/self/mountinfo
+            fi
             actual=${'$'}(sha256sum < ${quote(source)})
             [ "${'$'}{actual%% *}" = '$expected' ] || fail '文件内容已改变，请保留草稿并重新打开后合并'
-            chown --reference=${quote(source)} -- ${quote(temporary)}
-            chmod --reference=${quote(source)} -- ${quote(temporary)}
-            checked ${quote(source)}; checked_dir ${quote(directory)}
-            mv -fT -- ${quote(temporary)} ${quote(source)}
+            mode=${'$'}(stat -c '%a' -- ${quote(source)})
+            owner=${'$'}(stat -c '%u:%g' -- ${quote(source)})
+            umask 077
+            (set -C; cat > ${quote(temporary)})
+            [ "${'$'}(stat -c %s -- ${quote(temporary)})" = '${bytes.size}' ] || fail '文本写入不完整，原文件未修改'
+            chown "${'$'}owner" -- ${quote(temporary)} 2>/dev/null || :
+            chmod "${'$'}mode" -- ${quote(temporary)}
+            checked ${quote(source)}
+            actual=${'$'}(sha256sum < ${quote(source)})
+            [ "${'$'}{actual%% *}" = '$expected' ] || fail '文件内容已改变，请保留草稿并重新打开后合并'
+            mv -f -- ${quote(temporary)} ${quote(source)}
         """.trimIndent()
         val operation = operation()
         withContext(operation) {

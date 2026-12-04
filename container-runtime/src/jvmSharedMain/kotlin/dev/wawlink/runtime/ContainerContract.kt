@@ -47,6 +47,9 @@ data class ContainerInfo(
     val metadataError: String? = null,
     /** Advanced before intentional teardown; retained across restarts so late failures stay cancelled. */
     val stopGeneration: Long = 0,
+    val ownershipMigrationPending: Boolean = false,
+    val ownershipMigrationFrom: ContainerEngineType? = null,
+    val ownershipMigrationTarget: ContainerEngineType? = null,
 )
 /** Null progress means the current phase has no measurable total; never synthesize a percentage. */
 data class DeploymentProgress(val id: String, val name: String, val progress: Float?, val phase: String, val error: String? = null,
