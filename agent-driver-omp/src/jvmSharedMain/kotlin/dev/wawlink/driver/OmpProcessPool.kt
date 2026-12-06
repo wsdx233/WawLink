@@ -238,16 +238,25 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
         session(id, containerId, nextWorkspace, title, autoApprove = source.state.value.autoApprove)
     }
 
-    suspend fun deleteSession(id: String) = withContext(Dispatchers.IO) {
+    suspend fun deleteSession(id: String, startContainerIfUntouched: Boolean = true) = withContext(Dispatchers.IO) {
         val source = synchronized(this@OmpProcessPool) { sessions.remove(id) }
             ?: if (metadataFile(id).exists()) loadExisting(id) else null
         if (source != null) {
-            val files = files(source.containerId).session()
-            source.stopAccepting()
-            source.park()
-            source.dispose()
-            synchronized(this@OmpProcessPool) { sessions.remove(id) }
-            files.delete(guestSessionDirectory(source.containerId, id), recursive = true)
+            if (startContainerIfUntouched) {
+                val files = files(source.containerId).session()
+                source.stopAccepting()
+                source.park()
+                source.dispose()
+                synchronized(this@OmpProcessPool) { sessions.remove(id) }
+                files.delete(guestSessionDirectory(source.containerId, id), recursive = true)
+            } else {
+                source.stopAccepting()
+                source.park()
+                val cleanupGuest = source.hasGuestDirectory()
+                source.dispose()
+                synchronized(this@OmpProcessPool) { sessions.remove(id) }
+                if (cleanupGuest) files(source.containerId).session().delete(guestSessionDirectory(source.containerId, id), recursive = true)
+            }
         }
         val ownedBridges = synchronized(this@OmpProcessPool) {
             val removed = managementRepositories.filterKeys { it.third == id }.values.toList() +
@@ -474,8 +483,11 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
         @Volatile private var deferredExplorerQueue: List<QueuedPrompt> = emptyList()
         @Volatile private var storageFailure: String? = null
         private var startedNanos = System.nanoTime()
+        @Volatile private var guestDirectoryTouched = false
         @Volatile var sessionFile: String? = null
             private set
+
+        fun hasGuestDirectory(): Boolean = guestDirectoryTouched || sessionFile != null
 
         val explorer: OmpSessionExplorer by lazy {
             OmpSessionExplorer(id, containerId, workspace, sessionScope,
@@ -1412,6 +1424,7 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
             activeAttempt = attempt
             if (parkRequested) { attempt.intentional = true; throw OmpProcessStoppedException() }
             val directory = guestSessionDirectory(containerId, id)
+            guestDirectoryTouched = true
             files.mkdirs(directory)
             val workspaceDirectory = workspacePath(containerId, workspace)
             if (files.stat(workspaceDirectory) == null) files.mkdirs(workspacePath(containerId, workspace, write = true))

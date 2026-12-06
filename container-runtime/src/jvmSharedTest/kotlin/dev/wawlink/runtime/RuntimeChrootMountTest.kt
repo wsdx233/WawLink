@@ -916,6 +916,67 @@ class RuntimeChrootMountTest {
         } }
     }
 
+    @Test fun deferredChrootPreparePrioritizesOmpSessionPermissionsWithoutAppTraversalOrFullMigration() = fixture { fixture ->
+        with(fixture) {
+            File(root, "etc/passwd").writeText("root:x:0:0::/root:/bin/sh\nalice:x:1001:1002::/home/alice:/bin/sh\n")
+            RootfsOwnership.save(root, OwnershipManifest(emptyMap(), physical = ContainerEngineType.PROOT))
+            val untouched = File(root, "var/lib/private").apply { parentFile.mkdirs(); writeText("keep") }
+            val outside = File(directory, "outside-session").apply { writeText("outside"); Files.setAttribute(toPath(), "unix:mode", 0x100) }
+            val home = File(root, "home/alice").apply { mkdirs() }
+            val agent = File(home, ".omp/agent").apply { mkdirs() }
+            val agentConfig = File(agent, "config.yml").apply { writeText("model: default"); Files.setAttribute(toPath(), "unix:mode", 0x180) }
+            val sessions = File(agent, "wawlink/sessions").apply { mkdirs() }
+            val sessionFile = File(sessions, "s1/events.jsonl").apply { parentFile.mkdirs(); writeText("events"); Files.setAttribute(toPath(), "unix:mode", 0x180) }
+            val channel = File(sessions, "s1/management/channel.json").apply { parentFile.mkdirs(); writeText("{}"); Files.setAttribute(toPath(), "unix:mode", 0x180) }
+            val bridge = File(agent, "wawlink/management/session.mjs").apply { parentFile.mkdirs(); writeText("export {}"); Files.setAttribute(toPath(), "unix:mode", 0x180) }
+            val nativeSession = File(agent, "sessions/native.jsonl").apply { parentFile.mkdirs(); writeText("native"); Files.setAttribute(toPath(), "unix:mode", 0x180) }
+            val deps = File(sessions, "node_modules/keep").apply { parentFile.mkdirs(); writeText("dep"); Files.setAttribute(toPath(), "unix:mode", 0x100) }
+            Files.createSymbolicLink(File(sessions, "escape").toPath(), outside.toPath())
+            Files.createLink(File(sessions, "hardlink").toPath(), outside.toPath())
+            val chownLog = File(directory, "chown.log")
+            val foreign = if (ChrootHostIdentity.uid == 30003) 30004 else 30003
+            intercept("stat", """
+                if [ "${'$'}1" = -c ] && [ "${'$'}2" = '%h %u %g %a' ]; then
+                    set -- ${'$'}(${shellQuote(tool("stat"))} "${'$'}@")
+                    printf '%s %s %s %s\n' "${'$'}1" '$foreign' "${'$'}3" "${'$'}4"
+                else
+                    exec ${shellQuote(tool("stat"))} "${'$'}@"
+                fi
+            """.trimIndent())
+            intercept("chown", """
+                printf '%s\n' "${'$'}*" >> ${shellQuote(chownLog.path)}
+                [ "${'$'}1" != -h ] || shift
+                shift
+                exec ${shellQuote(tool("chown"))} -h "${'$'}(${shellQuote(tool("id"))} -u):${'$'}(${shellQuote(tool("id"))} -g)" "${'$'}@"
+            """.trimIndent())
+            val deferred = config.copy(user = "alice", ownershipMigrationDeferred = true)
+            // Model a chroot-created root-only 0700 session directory unreadable to the unprivileged App JVM.
+            Files.setAttribute(sessions.toPath(), "unix:mode", 0x0)
+            try {
+                val rootEngines = RuntimeEngines(RuntimePaths(data, nativeLibraryDir = File(directory, "native tools"), primaryExternalStorage = external)) { command ->
+                    Files.setAttribute(sessions.toPath(), "unix:mode", 0x1C0)
+                    try { engines.rootCommand(command) } finally { Files.setAttribute(sessions.toPath(), "unix:mode", 0x0) }
+                }
+                rootEngines.prepare(deferred)
+                rootEngines.unmount(deferred.id)
+            } finally {
+                Files.setAttribute(sessions.toPath(), "unix:mode", 0x1C0)
+            }
+            val chowned = chownLog.readLines()
+            for (expected in listOf(agentConfig, sessions, sessionFile.parentFile, sessionFile, channel, bridge, nativeSession)) {
+                assertTrue(chowned.any { it.startsWith("-h 1001:1002 ") && it.endsWith(expected.canonicalPath) },
+                    "应优先将 ${expected.path} 的属主修复为 1001:1002，实际记录：$chowned")
+                if (expected.isFile) assertEquals(0x180, (Files.getAttribute(expected.toPath(), "unix:mode") as Number).toInt() and 0x1FF)
+            }
+            for (excluded in listOf(untouched, deps, outside)) {
+                assertTrue(chowned.none { it.endsWith(excluded.canonicalPath) }, "不应修改无关或受保护路径：${excluded.path}")
+            }
+            assertEquals(ContainerEngineType.PROOT, RootfsOwnership.status(root)!!.physical)
+            assertEquals(0x100, (Files.getAttribute(outside.toPath(), "unix:mode") as Number).toInt() and 0x1FF)
+            assertEquals(0x100, (Files.getAttribute(deps.toPath(), "unix:mode") as Number).toInt() and 0x1FF)
+        }
+    }
+
     companion object {
         @JvmStatic fun main(arguments: Array<String>) {
             val config = ContainerConfig("root-output-probe", "Root output probe", arguments[1], engine = ContainerEngineType.CHROOT)

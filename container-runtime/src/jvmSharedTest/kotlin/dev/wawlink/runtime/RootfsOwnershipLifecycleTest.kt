@@ -309,6 +309,50 @@ class RootfsOwnershipLifecycleTest {
         }
     }
 
+    @Test fun deferredChrootWithUnreadableSessionDirectoryFallsBackToPrivilegedExportAndDelete() = runBlocking {
+        Fixture().use { f ->
+            val config = f.root("deferred-locked")
+            val root = File(config.rootfsPath)
+            val payload = f.put(root, "home/alice/payload", "portable")
+            Files.setAttribute(payload.toPath(), "unix:mode", "6751".toInt(8))
+            val session = f.put(root, "root/.omp/agent/wawlink/sessions/s1/events.jsonl", "history")
+            val sessions = session.parentFile.parentFile
+            RootfsOwnership.save(root, OwnershipManifest(mapOf("/home/alice/payload" to LogicalOwner(1001, 2001, "6751".toInt(8)))))
+            f.runtime.register(config)
+            f.runtime.update(config.copy(engine = ContainerEngineType.CHROOT), migrateOwnership = false)
+            val deferred = f.runtime.containers.value.single().config
+            f.runtime.close()
+            val privilegedRuntime = LocalContainerRuntime(
+                RuntimePaths(f.data, hostProot = File(f.tools, "proot-probe").path),
+                RootfsArchives::size,
+                startRootProcess = { command ->
+                    Files.setAttribute(sessions.toPath(), "unix:mode", 0x1C0)
+                    f.start(command)
+                },
+                runRootCommand = { command ->
+                    val locked = sessions.exists() && ((Files.getAttribute(sessions.toPath(), "unix:mode", NOFOLLOW_LINKS) as Number).toInt() and 0x1FF) == 0
+                    if (locked) Files.setAttribute(sessions.toPath(), "unix:mode", 0x1C0)
+                    try { f.run(command) } finally { if (locked && sessions.exists()) Files.setAttribute(sessions.toPath(), "unix:mode", 0x0) }
+                },
+            )
+            try {
+                Files.setAttribute(sessions.toPath(), "unix:mode", 0x0)
+                val archive = File(f.directory, "deferred-locked.tar.zst")
+                privilegedRuntime.exportRootfs(deferred.id, archive.path)
+                val restored = File(f.directory, "restored-locked")
+                RootfsArchives.extract(archive, restored)
+                assertEquals("history", File(restored, "root/.omp/agent/wawlink/sessions/s1/events.jsonl").readText())
+                assertEquals(LogicalOwner(1001, 2001, "6751".toInt(8)), RootfsOwnership.load(restored)!!.entries["/home/alice/payload"])
+                Files.setAttribute(sessions.toPath(), "unix:mode", 0x0)
+                privilegedRuntime.delete(deferred.id)
+                assertFalse(root.exists())
+            } finally {
+                if (sessions.exists()) runCatching { Files.setAttribute(sessions.toPath(), "unix:mode", 0x1C0) }
+                privilegedRuntime.close()
+            }
+        }
+    }
+
     @Test fun legacyChrootSkipRecordsOnlyActualPhysicalIdentityUntilExplicitConversion() = runBlocking {
         Fixture().use { f ->
             val config = f.root("legacy").copy(engine = ContainerEngineType.CHROOT, ownershipMigrationDeferred = true)

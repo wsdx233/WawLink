@@ -95,27 +95,39 @@ internal fun prepareMappedOwnership(config: ContainerConfig, root: File, homeNam
         val agent = File(omp, "agent")
         if (directory(agent)) {
             files(agent)
+            fun walk(start: Path) {
+                val pending = java.util.ArrayDeque<Path>()
+                pending.add(start)
+                while (pending.isNotEmpty()) {
+                    val current = pending.removeFirst()
+                    Files.newDirectoryStream(current).use { entries ->
+                        for (entry in entries) {
+                            if (excluded.any { entry.startsWith(it) }) continue
+                            val attrs = Files.readAttributes(entry, java.nio.file.attribute.BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                            when {
+                                attrs.isSymbolicLink -> Unit
+                                attrs.isDirectory -> {
+                                    // Check ownership/repair owner rwx before opening a child DirectoryStream.
+                                    if (entry.fileName.toString() !in mappedDependencyDirectories && directory(entry.toFile())) {
+                                        pending.add(entry)
+                                    }
+                                }
+                                attrs.isRegularFile -> {
+                                    if ((Files.getAttribute(entry, "unix:nlink", NOFOLLOW_LINKS) as Number).toLong() == 1L &&
+                                        (Files.getAttribute(entry, "unix:uid", NOFOLLOW_LINKS) as Number).toInt() == ChrootHostIdentity.uid) {
+                                        containerHostPath(config, entry.toFile())
+                                        mappedAccess(entry, directory = false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             for (name in listOf("wawlink", "sessions", "rules", "prompts", "agents", "advisors")) {
                 val location = File(agent, name)
                 if (!directory(location)) continue
-                Files.walkFileTree(location.toPath(), object : java.nio.file.SimpleFileVisitor<Path>() {
-                    override fun preVisitDirectory(dir: Path, attrs: java.nio.file.attribute.BasicFileAttributes): java.nio.file.FileVisitResult {
-                        if (dir != location.toPath() && dir.fileName.toString() in mappedDependencyDirectories) {
-                            return java.nio.file.FileVisitResult.SKIP_SUBTREE
-                        }
-                        return if (directory(dir.toFile())) java.nio.file.FileVisitResult.CONTINUE
-                            else java.nio.file.FileVisitResult.SKIP_SUBTREE
-                    }
-                    override fun visitFile(file: Path, attrs: java.nio.file.attribute.BasicFileAttributes): java.nio.file.FileVisitResult {
-                        if (attrs.isRegularFile && (Files.getAttribute(file, "unix:nlink", NOFOLLOW_LINKS) as Number).toLong() == 1L &&
-                            (Files.getAttribute(file, "unix:uid", NOFOLLOW_LINKS) as Number).toInt() == ChrootHostIdentity.uid &&
-                            excluded.none { file.startsWith(it) }) {
-                            containerHostPath(config, file.toFile())
-                            mappedAccess(file, directory = false)
-                        }
-                        return java.nio.file.FileVisitResult.CONTINUE
-                    }
-                })
+                walk(location.toPath())
             }
             val skills = File(agent, "skills")
             val builtin = File(skills, "wawlink-functions")

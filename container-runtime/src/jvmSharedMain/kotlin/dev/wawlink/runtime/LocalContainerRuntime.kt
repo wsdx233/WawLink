@@ -630,7 +630,12 @@ class LocalContainerRuntime internal constructor(
             val ownership = RootfsOwnership.status(root)
             if (ownership?.physical == ContainerEngineType.CHROOT || ownership?.pending == true || (ownership == null && existing.engine == ContainerEngineType.CHROOT)) {
                 RootfsOwnership.deleteRootfs(existing, engines::rootCommand)
-            } else RootfsArchives.deleteTree(root)
+            } else try {
+                RootfsArchives.deleteTree(root)
+            } catch (failure: java.nio.file.FileSystemException) {
+                if (existing.engine != ContainerEngineType.CHROOT) throw failure
+                RootfsOwnership.deleteRootfs(existing, engines::rootCommand)
+            }
         }
         configurations.remove(id)
         errors.remove(id)

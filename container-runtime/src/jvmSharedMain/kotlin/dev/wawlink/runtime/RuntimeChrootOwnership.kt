@@ -121,6 +121,24 @@ internal fun chrootOwnershipScript(
                 chmod "${'$'}mode" "${'$'}location"
             fi
         )
+        repair_tree() (
+            location=${'$'}1
+            [ ! -L "${'$'}location" ] && [ -d "${'$'}location" ] || exit 0
+            excluded "${'$'}location" && exit 0
+            repair "${'$'}location"
+            for entry in "${'$'}location"/* "${'$'}location"/.[!.]* "${'$'}location"/..?*; do
+                [ -e "${'$'}entry" ] || [ -L "${'$'}entry" ] || continue
+                [ ! -L "${'$'}entry" ] || continue
+                excluded "${'$'}entry" && continue
+                name=${'$'}{entry##*/}
+                case "${'$'}name" in node_modules|.git|.bun|.cache|.venv) continue;; esac
+                if [ -d "${'$'}entry" ]; then
+                    repair_tree "${'$'}entry"
+                elif [ -f "${'$'}entry" ]; then
+                    repair "${'$'}entry"
+                fi
+            done
+        )
         ensure_root() (
             location=${'$'}1
             if [ -d "${'$'}location" ] && [ ! -L "${'$'}location" ]; then checked "${'$'}location"; exit 0; fi
@@ -167,6 +185,14 @@ internal fun chrootOwnershipScript(
         done
         for dir in skills wawlink sessions rules prompts agents advisors; do
             repair "${'$'}home/.omp/agent/${'$'}dir"
+        done
+        for entry in "${'$'}home/.omp/agent"/* "${'$'}home/.omp/agent"/.[!.]* "${'$'}home/.omp/agent"/..?*; do
+            if [ ! -L "${'$'}entry" ] && [ -f "${'$'}entry" ]; then
+                repair "${'$'}entry"
+            fi
+        done
+        for tree in "${'$'}home/.omp/agent/wawlink/sessions" "${'$'}home/.omp/agent/wawlink/management" "${'$'}home/.omp/agent/sessions"; do
+            repair_tree "${'$'}tree"
         done
         repair "${'$'}home/.omp/agent/skills/wawlink-functions"
         repair "${'$'}home/.omp/agent/skills/wawlink-functions/SKILL.md"

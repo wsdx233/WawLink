@@ -456,9 +456,7 @@ internal class RuntimeEngines(
             }
             onProgress("准备容器登录权限", null)
             val user = loginIdentity(config, this::rootCommand, resolvedRoot = root)
-            if (config.ownershipMigrationDeferred && ownership?.physical == ContainerEngineType.PROOT) {
-                prepareMappedOwnership(config, root, loginHome(config, user))
-            } else prepareChrootOwnership(config, root, user.uid, user.gid, loginHome(config, user), ::mountCommand, owned.map { it.target })
+            prepareChrootOwnership(config, root, user.uid, user.gid, loginHome(config, user), ::mountCommand, owned.map { it.target })
             return root
         } catch (failure: Throwable) {
             try { unmount(config.id) } catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }

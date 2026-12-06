@@ -106,7 +106,7 @@ internal class RootfsHostFiles(
     ) {
         require(bytes.size <= MAX_BYTES) { "容器管理文件过大" }
         require(expectedRevision == null || expectedRevision.matches(Regex("[0-9a-f]{64}")))
-        val committedOwner = if (RootfsAccess.requiresRoot(config)) {
+        val committedOwner = if (RootfsAccess.requiresRoot(config) || (config.engine == ContainerEngineType.CHROOT && !isMappedAccessible(root, target))) {
             writePrivileged(root, target, bytes, expectedRevision, defaultMode, preserveOwner, replaceSymlink)
         } else try {
             prepareMappedHostDirectory(config, target.parent.toFile())
@@ -258,6 +258,25 @@ internal class RootfsHostFiles(
             require(!target.startsWith(root.resolve(mount.trimStart('/')))) { "容器管理路径不能位于挂载内" }
         }
         return root to target
+    }
+
+    private fun isMappedAccessible(root: Path, target: Path): Boolean = try {
+        var current = root
+        var accessible = true
+        for (part in root.relativize(target)) {
+            current = current.resolve(part)
+            if (!Files.exists(current, NOFOLLOW_LINKS)) break
+            if (Files.isSymbolicLink(current)) break
+            val owner = (Files.getAttribute(current, "unix:uid", NOFOLLOW_LINKS) as Number).toInt()
+            if (owner != ChrootHostIdentity.uid &&
+                !(Files.isReadable(current) && Files.isWritable(current) && (!Files.isDirectory(current, NOFOLLOW_LINKS) || Files.isExecutable(current)))) {
+                accessible = false
+                break
+            }
+        }
+        accessible
+    } catch (_: AccessDeniedException) {
+        false
     }
 
     private fun checkPath(root: Path, target: Path, replaceSymlink: Boolean) {

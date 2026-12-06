@@ -40,6 +40,7 @@ class AppCoordinatorSessionRestoreTest {
         val containers = MutableStateFlow<List<ContainerInfo>>(emptyList())
         private val deployments = MutableStateFlow<List<DeploymentProgress>>(emptyList())
         private val children = CopyOnWriteArrayList<Process>()
+        val processOpens = java.util.concurrent.atomic.AtomicInteger()
         private val home = File(directory, "guest-home").apply { mkdirs() }
         private val configuration = ContainerConfig("fixture", "历史容器", File(directory, "rootfs").path, environment = mapOf("HOME" to home.path))
         private val runtime = Proxy.newProxyInstance(ContainerRuntime::class.java.classLoader, arrayOf(ContainerRuntime::class.java)) { _, method, args ->
@@ -48,6 +49,7 @@ class AppCoordinatorSessionRestoreTest {
                 "getDeployments" -> deployments
                 "close" -> Unit
                 "openProcess", "openRunningProcess" -> {
+                    processOpens.incrementAndGet()
                     @Suppress("UNCHECKED_CAST")
                     val arguments = args[1] as List<String>
                     check(arguments.take(2) == listOf("/usr/local/bin/bun", "-e")) { "Container engine is unavailable" }
@@ -313,6 +315,28 @@ class AppCoordinatorSessionRestoreTest {
             assertEquals(fixture.ids, fixture.metadata().getProperty("ids").split(','))
             fixture.app.leaveSession(created)
             assertFalse(fixture.app.hasSession(created))
+        }
+    }
+
+    @Test fun leavingUntouchedEmptyDraftDoesNotWakeStoppedContainer() = runBlocking {
+        Fixture(1).use { fixture ->
+            fixture.publishContainers(running = false)
+            val draft = fixture.app.create("", "fixture", "/workspace")
+            val controller = fixture.app.openSession(draft)
+            withTimeout(5_000) { controller.state.first { !it.modelLoading } }
+            fixture.containers.value = fixture.containers.value.map { it.copy(running = false, stopGeneration = it.stopGeneration + 1) }
+            fixture.processOpens.set(0)
+            while (fixture.app.notice.value != null) fixture.app.dismissNotice()
+            fixture.app.leaveSession(draft)
+            withTimeout(5_000) {
+                fixture.app.sessions.first { items -> items.none { it.record.id == draft } }
+                fixture.app.busy.first { it == 0 }
+            }
+            assertFalse(fixture.containers.value.single().running)
+            assertEquals(0, fixture.processOpens.get())
+            assertNull(fixture.app.notice.value)
+            assertFalse(fixture.driverMetadata(draft).exists())
+            assertFalse(fixture.journal(draft).exists())
         }
     }
 

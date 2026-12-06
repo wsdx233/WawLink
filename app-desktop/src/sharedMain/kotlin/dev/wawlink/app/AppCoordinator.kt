@@ -522,7 +522,7 @@ class AppCoordinator(val runtime: ContainerRuntime, val pool: OmpProcessPool, va
             drafts.discard(id)
             composerDrafts.discard(id)
         }
-        launch { pool.deleteSession(id); persistSessions() }
+        launch { pool.deleteSession(id, startContainerIfUntouched = false); persistSessions() }
     }
 
     fun openedSession(id: String): AgentSessionController? = synchronized(controllers) { controllers[id] }

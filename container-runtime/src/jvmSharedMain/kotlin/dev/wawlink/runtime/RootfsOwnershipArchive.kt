@@ -19,9 +19,21 @@ internal suspend fun exportOwnedRootfs(
     RootfsOwnership.requireStable(config)
     val root = File(config.rootfsPath).canonicalFile
     require(!archive.canonicalFile.toPath().startsWith(root.toPath())) { "导出文件不能位于容器 Rootfs 内" }
-    val privileged = RootfsOwnership.physical(config) == ContainerEngineType.CHROOT || RootfsAccess.requiresRoot(config)
+    var privileged = RootfsOwnership.physical(config) == ContainerEngineType.CHROOT || RootfsAccess.requiresRoot(config)
     if (privileged) RootfsOwnership.preflight(rootCommand)
-    val entries = RootfsOwnership.snapshot(config, rootCommand.takeIf { privileged })
+    val entries = if (privileged) RootfsOwnership.snapshot(config, rootCommand) else try {
+        val local = RootfsOwnership.snapshot(config, null)
+        if (config.engine == ContainerEngineType.CHROOT && local.any { !it.symbolicLink && it.uid != ChrootHostIdentity.uid.toLong() }) {
+            privileged = true
+            RootfsOwnership.preflight(rootCommand)
+            RootfsOwnership.snapshot(config, rootCommand)
+        } else local
+    } catch (denied: java.nio.file.AccessDeniedException) {
+        if (config.engine != ContainerEngineType.CHROOT) throw denied
+        privileged = true
+        RootfsOwnership.preflight(rootCommand)
+        RootfsOwnership.snapshot(config, rootCommand)
+    }
     val protected = RootfsOwnership.exclusions(config, rootCommand.takeIf { privileged })
     val sanitizer = if (sanitization.isSanitized) {
         val homes = if (privileged) RootfsOwnership.exportHomes(config, entries, rootCommand) else sanitizedExportHomes(config)

@@ -408,4 +408,41 @@ class RuntimeEnginesTest {
         assertEquals(0x100, (Files.getAttribute(file.toPath(), "unix:mode") as Number).toInt() and 0x1FF)
         assertEquals("private", file.readText())
     }
+
+    @Test fun mappedStartupRepairsUnreadableSessionSubdirectoriesAndSkipsLockedDependenciesAndMounts() = fixture { directory, data, root, _ ->
+        val home = File(root, "root").apply { mkdirs() }
+        val agent = File(home, ".omp/agent").apply { mkdirs() }
+        val sessions = File(agent, "wawlink/sessions").apply { mkdirs() }
+        val active = File(sessions, "active").apply { mkdirs() }
+        val history = File(active, "events.jsonl").apply { writeText("history") }
+        val lockedDeps = File(agent, "wawlink/node_modules").apply { mkdirs() }
+        val depFile = File(lockedDeps, "keep").apply { writeText("dep") }
+        val lockedMount = File(agent, "wawlink/mounted").apply { mkdirs() }
+        val mountFile = File(lockedMount, "keep").apply { writeText("mounted") }
+        Files.setAttribute(history.toPath(), "unix:mode", 0x100) // 0400
+        Files.setAttribute(depFile.toPath(), "unix:mode", 0x100)
+        Files.setAttribute(mountFile.toPath(), "unix:mode", 0x100)
+        Files.setAttribute(active.toPath(), "unix:mode", 0xC0) // 0300: unreadable before repair
+        Files.setAttribute(sessions.toPath(), "unix:mode", 0x0) // 0000: unreadable before repair
+        Files.setAttribute(lockedDeps.toPath(), "unix:mode", 0x0)
+        Files.setAttribute(lockedMount.toPath(), "unix:mode", 0x0)
+        val config = ContainerConfig(
+            "mapped-unreadable-sessions", "会话权限", root.path, arch = System.getProperty("os.arch"),
+            engine = ContainerEngineType.PROOT, shell = "/bin/sh", link2symlink = false,
+            mounts = listOf(ContainerMount(directory.path, "/root/.omp/agent/wawlink/mounted")),
+        )
+        try {
+            RuntimeEngines(RuntimePaths(data, hostProot = "/bin/true")).prepare(config)
+            assertEquals(0x1C0, (Files.getAttribute(sessions.toPath(), "unix:mode") as Number).toInt() and 0x1FF)
+            assertEquals(0x1C0, (Files.getAttribute(active.toPath(), "unix:mode") as Number).toInt() and 0x1FF)
+            assertEquals(0x180, (Files.getAttribute(history.toPath(), "unix:mode") as Number).toInt() and 0x1FF)
+            assertEquals("history", history.readText())
+            assertEquals(0x0, (Files.getAttribute(lockedDeps.toPath(), "unix:mode") as Number).toInt() and 0x1FF)
+            assertEquals(0x0, (Files.getAttribute(lockedMount.toPath(), "unix:mode") as Number).toInt() and 0x1FF)
+        } finally {
+            for (folder in listOf(sessions, active, lockedDeps, lockedMount)) {
+                runCatching { Files.setAttribute(folder.toPath(), "unix:mode", 0x1C0) }
+            }
+        }
+    }
 }
