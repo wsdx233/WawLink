@@ -340,6 +340,46 @@ class AppCoordinatorSessionRestoreTest {
         }
     }
 
+    @Test fun damagedAppearanceAndIndexDoNotHideReadableSessionsOrOverwriteTheIndex() = runBlocking {
+        Fixture(1).use { fixture ->
+            val id = fixture.ids.single()
+            fixture.restart { File(fixture.directory, "appearance.properties").writeText("dark=\\uZZZZ\n") }
+            assertEquals(id, withTimeout(5_000) { fixture.app.sessions.first { it.isNotEmpty() } }.single().record.id)
+
+            val index = File(fixture.directory, "sessions.properties")
+            val corrupt = "ids=$id,missing\n$id.container=fixture\n$id.title=Existing\n"
+            fixture.restart { index.writeText(corrupt) }
+            fixture.app.togglePin(setOf(id))
+            assertEquals(corrupt, index.readText())
+            assertEquals(0, fixture.processOpens.get())
+        }
+    }
+
+    @Test fun explicitRecoveryRepairsAZeroByteIndexOnlyForProvenSessionsAndStaysLazyAfterRestart() = runBlocking {
+        Fixture(2).use { fixture ->
+            fixture.publishContainers(running = false)
+            val (admitted, optimistic) = fixture.ids
+            for (id in fixture.ids) fixture.driverMetadata(id).writeText(
+                """{"id":"$id","containerId":"fixture","workspace":"/workspace","title":"$id"}""")
+            fixture.journal(admitted).appendText("""{"type":"message_start","messageId":"accepted","message":{"role":"user","content":"saved-$admitted","timestamp":1}}""" + "\n{truncated")
+            val index = File(fixture.directory, "sessions.properties")
+            fixture.restart { index.writeText("") }
+            assertFalse(fixture.app.hasSession(admitted))
+            assertEquals(1, fixture.app.recoverLostSessions())
+            assertTrue(fixture.app.hasSession(admitted))
+            assertFalse(fixture.app.hasSession(optimistic))
+            assertEquals(admitted, fixture.metadata().getProperty("ids"))
+            assertEquals(0L, fixture.directory.listFiles()!!.single { it.name.startsWith("sessions.properties.corrupt-") }.length())
+
+            fixture.restart { assertTrue(index.delete()) }
+            val restored = withTimeout(5_000) { fixture.app.sessions.first { it.isNotEmpty() } }.single()
+            assertEquals(admitted, restored.record.id)
+            assertTrue(restored.state.feed.isEmpty())
+            assertNull(fixture.app.openedSession(admitted))
+            assertEquals(0, fixture.processOpens.get())
+        }
+    }
+
     private fun containsSavedMessage(feed: List<FeedItem>, id: String): Boolean = countSavedMessages(feed, id) > 0
     private fun countSavedMessages(feed: List<FeedItem>, id: String): Int = feed.sumOf { item ->
         when (item) {

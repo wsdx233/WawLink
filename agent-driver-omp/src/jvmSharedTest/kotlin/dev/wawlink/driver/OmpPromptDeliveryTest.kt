@@ -11,6 +11,7 @@ import java.io.OutputStream
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
@@ -139,7 +140,9 @@ class OmpPromptDeliveryTest {
             transport.acceptUser(prompt); transport.respond(prompt)
             awaitState { it.feed.filterIsInstance<UserMessageItem>().singleOrNull()?.accepted == true }
             val journal = File(data, "omp-sessions").listFiles()!!.single { it.extension == "jsonl" }
-            assertTrue(journal.delete()); assertTrue(journal.mkdir())
+            val unavailable = Files.createDirectory(directory.resolve("log-as-directory").toPath())
+            val blocked = Files.createSymbolicLink(journal.resolveSibling("blocked-log").toPath(), unavailable)
+            Files.move(blocked, journal.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             transport.emit("""{"type":"message_end","messageId":"answer","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"模型真实失败"}}""")
             val failed = awaitState { it.error?.contains("日志保存失败") == true && it.error?.contains("模型真实失败") == true }
             assertTrue(transport.isAlive)
@@ -148,7 +151,7 @@ class OmpPromptDeliveryTest {
             val protocolFailure = awaitState { it.error?.contains("协议") == true && it.error?.contains("日志保存失败") == true }
             assertFalse(protocolFailure.error.orEmpty().contains("sk-private-invalid-frame"))
             assertTrue(protocolFailure.feed.filterIsInstance<UserMessageItem>().single().accepted)
-            assertFalse(transport.isAlive)
+            assertTrue(withContext(Dispatchers.IO) { transport.waitFor(5, TimeUnit.SECONDS) })
             assertTrue(pool.runtimeIssues.value.isEmpty())
         }
     }
@@ -377,18 +380,82 @@ class OmpPromptDeliveryTest {
             val optimistic = controller.state.value.feed.filterIsInstance<UserMessageItem>().single()
             assertEquals("立即显示", optimistic.text)
             assertFalse(optimistic.accepted)
+            assertTrue(pool.recoveredSessionMetadata().isEmpty())
             assertEquals(SessionStatus.RUNNING, controller.state.value.status)
             opened.await()
             gate.complete(transport)
             val request = transport.request()
             assertFalse(controller.state.value.feed.filterIsInstance<UserMessageItem>().single().accepted)
+            assertTrue(pool.recoveredSessionMetadata().single().getOrThrow().pending)
             transport.acceptUser(request)
             val accepted = awaitState { it.feed.filterIsInstance<UserMessageItem>().singleOrNull()?.accepted == true }
             assertEquals(optimistic.copy(accepted = true), accepted.feed.filterIsInstance<UserMessageItem>().single())
+            val admitted = pool.recoveredSessionMetadata().single().getOrThrow()
+            assertEquals("session", admitted.id)
+            assertFalse(admitted.pending)
+            assertEquals("/workspace", admitted.workspace)
             transport.respond(request)
             transport.finish(request)
             val finished = awaitState { it.status == SessionStatus.DONE }
             assertEquals(listOf(optimistic.copy(accepted = true)), finished.feed.filterIsInstance<UserMessageItem>())
+        }
+    }
+
+    @Test fun firstDispatchWithoutNativeAckSurvivesHostRestartWithoutRetry() = runBlocking {
+        fixture {
+            gate.complete(transport)
+            val text = "  发送结果待确认\n "
+            val file = File(directory, "notes.txt").apply { writeText("恢复原始附件") }
+            val attachment = AttachmentFile("notes", file.name, file.path, "text/plain", file.length())
+            controller.sendPrompt(text, listOf(attachment))
+            val request = transport.request()
+            val promptId = request.string("id")
+            pool.close()
+            pool = OmpProcessPool(runtime, data)
+            val pending = pool.recoveredSessionMetadata().single().getOrThrow()
+            assertTrue(pending.pending)
+            assertFalse(pending.deleted)
+
+            val restored = pool.session(pending.id, pending.containerId, pending.workspace, pending.title)
+            val state = withTimeout(5_000) { restored.state.first { it.failedPrompts.isNotEmpty() } }
+            assertEquals(listOf(FailedPrompt(promptId, text, listOf(attachment), retryable = false)), state.failedPrompts)
+            assertTrue(state.feed.filterIsInstance<UserMessageItem>().isEmpty())
+            assertEquals(SessionStatus.STOPPED, state.status)
+            assertFailsWith<IllegalStateException> { restored.retryFailedPrompt(promptId) }
+        }
+    }
+
+    @Test fun processLossAndHostRestartKeepOnlyTheUnmatchedTailOutsideNativeHistory() = runBlocking {
+        fixture {
+            gate.complete(transport)
+            controller.sendPrompt("已接收")
+            val first = transport.request()
+            transport.acceptUser(first)
+            transport.respond(first)
+            transport.emit("""{"type":"message_start","messageId":"partial","message":{"role":"assistant","timestamp":124,"content":[{"type":"text","text":"只在宿主日志中的尾部"}]}}""")
+            val partial = awaitState { it.feed.any { item -> item is AssistantMessageItem } }
+                .feed.filterIsInstance<AssistantMessageItem>().single()
+            val sessionDir = File(root, chatArguments[chatArguments.indexOf("--session-dir") + 1].trimStart('/'))
+            val entry = DriverJson.parseToJsonElement("""{"id":"input","parentId":null,"type":"message","message":{"role":"user","content":"已接收","timestamp":123}}""").jsonObject
+            File(sessionDir, "native.jsonl").writeText("""{"type":"session","id":"native","cwd":"/workspace"}""" + "\n$entry\n")
+            transport.destroy()
+            awaitState { it.status == SessionStatus.ERROR }
+            pool.close()
+            pool = OmpProcessPool(runtime, data)
+            val reopened = pool.session("session", "fixture", "/workspace")
+            withTimeout(5_000) { reopened.state.first { it.feed.any { node -> node.id == partial.id } } }
+
+            val replacement = replacementChat()
+            reopened.sendPrompt("继续")
+            replyWithNativeHistory(sessionDir, "native", entry)
+
+            val next = replacement.request()
+            assertEquals("继续", next.string("message"))
+            val after = reopened.state.value.feed
+            assertEquals(listOf("已接收", "继续"), after.filterIsInstance<UserMessageItem>().map { it.text })
+            val group = after.filterIsInstance<StepGroupNodeItem>().single { it.title == "已中断" }
+            assertEquals(listOf(partial.copy(isStreaming = false)), group.children)
+            assertEquals(NodeStatus.STOPPED, group.state)
         }
     }
 
@@ -529,6 +596,7 @@ class OmpPromptDeliveryTest {
             })
             val failed = awaitState { it.error == "发送钩子拒绝" && it.feed.none { item -> item.id == id } }
             assertEquals(SessionStatus.ERROR, failed.status)
+            assertTrue(pool.recoveredSessionMetadata().isEmpty())
         }
     }
 
@@ -1155,10 +1223,12 @@ class OmpPromptDeliveryTest {
             awaitState { !it.modelLoading }
             gate.complete(transport)
             controller.sendPrompt("尚未接收")
-            transport.request()
+            val request = transport.request()
             assertFalse(controller.state.value.feed.filterIsInstance<UserMessageItem>().single().accepted)
             stopContainer()
-            val stopped = awaitState { it.status == SessionStatus.STOPPED && it.feed.filterIsInstance<UserMessageItem>().isEmpty() }
+            val stopped = awaitState { it.status == SessionStatus.STOPPED && it.failedPrompts.isNotEmpty() }
+            assertTrue(stopped.feed.filterIsInstance<UserMessageItem>().isEmpty())
+            assertEquals(listOf(FailedPrompt(request.string("id"), "尚未接收", emptyList(), retryable = false)), stopped.failedPrompts)
             assertNull(stopped.error)
             controller.selectModel("manual", "retryable")
             awaitState { it.modelId == "retryable" }
@@ -1378,6 +1448,7 @@ class OmpPromptDeliveryTest {
                 val original = history.readBytes()
                 gate.complete(transport)
                 controller.sendPrompt("恢复当前用户会话")
+                replyWithNativeHistory(history.parentFile, "restored")
                 transport.request()
                 assertEquals(guestSessions, chatArguments[chatArguments.indexOf("--session-dir") + 1])
                 assertEquals("$guestSessions/existing.jsonl", chatArguments[chatArguments.indexOf("--resume") + 1])
@@ -1617,6 +1688,8 @@ class OmpPromptDeliveryTest {
                 check(containers.value.any { it.config.id == id && it.running }) { "容器已停止" }
                 return openProcess(id, arguments, cwd, environment)
             }
+            override suspend fun openRunningProcessWithIdentity(id: String, arguments: List<String>, cwd: String, environment: Map<String, String>) =
+                AdmittedContainerProcess(openRunningProcess(id, arguments, cwd, environment), null)
             override suspend fun openProcess(id: String, arguments: List<String>, cwd: String, environment: Map<String, String>): Process {
                 if (fileWorkerUnavailable && arguments.take(2) == listOf("/usr/local/bin/bun", "-e")) return FinishedProcess("", 127)
                 OmpGuestFilesFixture.launch(arguments, root, environment)?.let {
@@ -1667,7 +1740,7 @@ class OmpPromptDeliveryTest {
             }
             override suspend fun closeProcess(id: String, process: Process) {
                 if (process is FinishedProcess) process.closed.complete(Unit)
-                else local.closeProcess(id, process)
+                else super<ContainerRuntime>.closeProcess(id, process)
             }
         }
         var pool: OmpProcessPool
@@ -1698,6 +1771,35 @@ class OmpPromptDeliveryTest {
             return managementTransport.managementRequest("modelsSnapshot")
         }
         suspend fun awaitState(predicate: (ChatSessionUiState) -> Boolean): ChatSessionUiState = withTimeout(5_000) { controller.state.first(predicate) }
+        suspend fun replyWithNativeHistory(sessionDir: File, sessionId: String, vararg entries: JsonObject) {
+            val management = File(sessionDir, "management")
+            val requestFile = withTimeout(5_000) {
+                var file = management.listFiles()?.firstOrNull { it.name.startsWith("request-") && it.extension == "json" }
+                while (file == null) {
+                    delay(10)
+                    file = management.listFiles()?.firstOrNull { it.name.startsWith("request-") && it.extension == "json" }
+                }
+                file
+            }
+            val request = DriverJson.parseToJsonElement(requestFile.readText()).jsonObject
+            assertEquals("explorer_history_replay", request.string("op"))
+            val id = request.string("id")
+            val descriptor = buildJsonObject {
+                put("instance", request.string("instance")); put("sessionId", sessionId)
+                put("leafId", entries.lastOrNull()?.getValue("id") ?: JsonNull); put("entryCount", entries.size)
+            }
+            val artifact = "history-$id.jsonl"
+            File(management, artifact).bufferedWriter().use { writer ->
+                writer.appendLine(descriptor.toString())
+                for (entry in entries) {
+                    val metadata = JsonObject(entry - "message" + entry.getValue("message").jsonObject.filterKeys { it in setOf("role", "timestamp") })
+                    writer.appendLine(metadata.toString()).appendLine(entry.toString())
+                }
+            }
+            val receipt = JsonObject(descriptor + mapOf("success" to JsonPrimitive(true), "artifact" to JsonPrimitive(artifact)))
+            val temporary = File(management, "response.tmp").apply { writeText(receipt.toString()) }
+            assertTrue(temporary.renameTo(File(management, "response-$id.json")))
+        }
         suspend fun awaitIssue(): OmpRuntimeIssue = withTimeout(5_000) { pool.runtimeIssues.first { "fixture" in it }.getValue("fixture") }
         suspend fun replacementChat(ready: Boolean = true): RpcTransport = RpcTransport(ready = ready).also {
             replacements += it

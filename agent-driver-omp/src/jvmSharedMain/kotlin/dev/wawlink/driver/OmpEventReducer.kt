@@ -5,6 +5,8 @@ import kotlinx.serialization.json.*
 
 internal data class UserMessagePosition(val groupId: String?, val afterId: String?)
 
+private const val interruptionPrefix = "wawlink:interrupted:"
+
 internal fun placeUserMessage(feed: List<FeedItem>, user: UserMessageItem, position: UserMessagePosition,
     positions: Map<String, UserMessagePosition> = emptyMap()): List<FeedItem> {
     fun insert(items: List<FeedItem>): List<FeedItem> {
@@ -69,16 +71,24 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
     private val archivedNativeEntries = linkedMapOf<String, String>()
     private val entries = linkedMapOf<String, JsonObject>()
     private var leafEntryId: String? = null
+    private var runPrefix: List<FeedItem>? = null
     private var nativeReplay: NativeReplay? = null
     private data class NativeReplay(
         val priorMessages: Map<MessageIdentity, List<Map.Entry<String, JsonObject>>>,
         val priorNativeMessages: Map<String, String>,
         val priorUsers: Map<String, UserMessageItem>,
         val priorUserFeedIds: Map<String, String>,
+        val interruption: InterruptedProjection?,
+        val pendingPrompt: Pair<String, Long>?,
         val matched: MutableSet<String> = hashSetOf(),
         val askCalls: MutableMap<String, JsonObject> = hashMapOf(),
         var cursor: String? = null,
     )
+
+    private data class InterruptedProjection(val id: String, val before: List<FeedItem>?, val feed: List<FeedItem>, val atMillis: Long)
+
+    internal fun beginRun() { runPrefix = state.feed }
+    internal val hasUnsettledRun: Boolean get() = runPrefix != null
     private data class MessageIdentity(val role: String?, val timestamp: Long?, val responseId: String?, val toolCallId: String?)
     private fun messageIdentity(message: JsonObject) = MessageIdentity(message.string("role"), message.number("timestamp"),
         message.string("responseId"), message.string("toolCallId"))
@@ -249,10 +259,13 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
     }
 
     /** The pool verifies and journals the pinned artifact before applying the root-to-leaf entries. */
-    internal fun beginNativeBranch() {
+    internal fun beginNativeBranch(interruptionId: String? = null, interruptedAt: Long = eventTimeMillis,
+        pendingPrompt: Pair<String, Long>? = null) {
+        val interruption = interruptionId?.let { InterruptedProjection(it, runPrefix, state.feed, interruptedAt) }
+        runPrefix = null
         nativeReplay = NativeReplay(messages.entries.map { java.util.AbstractMap.SimpleImmutableEntry(it.key, it.value) }
             .groupBy { messageIdentity(it.value) }, nativeMessages.toMap(),
-            allItems(state.feed).filterIsInstance<UserMessageItem>().associateBy { it.id }, userFeedIds.toMap())
+            allItems(state.feed).filterIsInstance<UserMessageItem>().associateBy { it.id }, userFeedIds.toMap(), interruption, pendingPrompt)
         currentMessage = null; messageStack.clear(); messages.clear(); completedBlocks.clear()
         blockStartedAt.clear(); usageByMessage.clear(); reconciledUsers.clear(); userFeedIds.clear()
         userPositions.clear(); positionTails.clear(); tools.clear(); argumentDeltas.clear()
@@ -323,8 +336,10 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
     }
 
     private fun restoreNativeMessage(replay: NativeReplay, entryId: String, entry: JsonObject, message: JsonObject) {
-        val prior = replay.priorNativeMessages[entryId] ?: replay.priorMessages[messageIdentity(message)]
-            ?.firstOrNull { it.key !in replay.matched && sameMessage(it.value, message) }?.key
+        val identity = messageIdentity(message)
+        val candidates = replay.priorMessages[identity]
+        val prior = replay.priorNativeMessages[entryId] ?: candidates?.firstOrNull { it.key !in replay.matched && sameMessage(it.value, message) }?.key
+            ?: if (identity.responseId != null || identity.toolCallId != null) candidates?.singleOrNull()?.key?.takeUnless { it in replay.matched } else null
         if (prior != null) replay.matched.add(prior)
         val role = message.string("role")
         val previous = if (role == "user" && prior != null) replay.priorUsers[replay.priorUserFeedIds[prior] ?: prior] else null
@@ -333,7 +348,7 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
         previous?.let {
             rememberAttachmentPrompt(messageId, originalUserText[it.id] ?: it.text, it.attachments, contentText(message["content"]))
         }
-        snapshot(messageId, message, true, historical = true)
+        snapshot(messageId, message, true, historical = true, matchUnconfirmed = prior == null && previous == null)
         if (previous != null) (item(messageId) as? UserMessageItem)?.let { user ->
             put(user.copy(attachments = previous.attachments.ifEmpty { user.attachments }, timestamp = previous.timestamp))
         }
@@ -346,13 +361,38 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
     }
 
     internal fun finishNativeBranch(leafId: String?) {
-        check(checkNotNull(nativeReplay).cursor == leafId) { "原生历史重放叶节点不匹配" }
+        val replay = checkNotNull(nativeReplay)
+        check(replay.cursor == leafId) { "原生历史重放叶节点不匹配" }
         nativeReplay = null
         closeGroup(NodeStatus.OK)
         leafEntryId = leafId
         firstKeptEntryId = entries.values.lastOrNull { it.string("type") == "compaction" }?.string("firstKeptEntryId")
         markCompactedBoundary()
         state = state.copy(status = SessionStatus.IDLE, actionText = "准备就绪")
+        if (state.failedPrompts.any { hasConfirmedUser(it.id) }) {
+            state = state.copy(failedPrompts = state.failedPrompts.filterNot { hasConfirmedUser(it.id) })
+        }
+        replay.interruption?.let(::restoreInterruptedProjection)
+    }
+
+    private fun restoreInterruptedProjection(projection: InterruptedProjection) {
+        // The tool suffix is its native call ID; the generation changes on reconnection.
+        fun stableId(item: FeedItem) = if (item is ToolNodeItem) "tool:${item.id.substringAfter(":tool:")}" else item.id
+        val canonical = allItems(state.feed).map(::stableId).toHashSet()
+        fun missing(items: List<FeedItem>, before: Set<String>): List<FeedItem> = items.mapNotNull { item ->
+            if (item is StepGroupNodeItem) {
+                if (item.id.startsWith(interruptionPrefix)) null else missing(item.children, before).takeIf { it.isNotEmpty() }?.let { item.copy(children = it) }
+            } else item.takeUnless { stableId(it) in canonical || it.id in before || it is UserMessageItem && !it.accepted }
+        }
+        val retained = projection.feed.filterIsInstance<StepGroupNodeItem>().mapNotNull { group ->
+            if (!group.id.startsWith(interruptionPrefix)) null
+            else missing(group.children, emptySet()).takeIf { it.isNotEmpty() }?.let { group.copy(children = it) }
+        }
+        val tail = projection.before?.let { prefix -> missing(projection.feed, allItems(prefix).map(FeedItem::id).toHashSet()) }.orEmpty()
+        val preserved = if (tail.isEmpty()) retained else retained + StepGroupNodeItem(
+            "$interruptionPrefix${projection.id}", "已中断", icon = "history", state = NodeStatus.STOPPED,
+            children = stopFeed(tail, projection.atMillis), isExpanded = false)
+        if (preserved.isNotEmpty()) state = state.copy(feed = state.feed + preserved)
     }
 
     internal fun updateNativeCompaction(records: List<JsonObject>, leafId: String?) {
@@ -410,6 +450,7 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
                 state = state.copy(slashCommands = emptyList(), slashCommandsError = null)
             }
             "agent_start" -> {
+                if (runPrefix == null) beginRun()
                 if (startedAt == null) {
                     planAfterUser = true
                     activeGroup = null
@@ -545,7 +586,7 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
         }
     }
 
-    private fun snapshot(id: String, message: JsonObject, final: Boolean, historical: Boolean = false) {
+    private fun snapshot(id: String, message: JsonObject, final: Boolean, historical: Boolean = false, matchUnconfirmed: Boolean = true) {
         messages[id] = message
         when (message.string("role")) {
             "user" -> {
@@ -572,9 +613,15 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
                         } else null
                         // A pipe failure may be followed by native admission. Keep the original
                         // identity so recovery cannot offer an already accepted request again.
-                        val uncertain = if (queued == null) state.failedPrompts.firstOrNull {
-                            !it.retryable && it.id !in reconciledUsers &&
-                                (wireUserText[it.id] ?: attachmentWireMessage(it.text, it.attachments)) == wireText
+                        val uncertain = if (queued == null && matchUnconfirmed) {
+                            val replay = nativeReplay
+                            val pendingId = replay?.pendingPrompt?.takeIf { (_, sentAt) ->
+                                message.number("timestamp")?.let { it >= sentAt } == true
+                            }?.first
+                            state.failedPrompts.firstOrNull {
+                                !it.retryable && it.id !in reconciledUsers && (replay == null || it.id == pendingId) &&
+                                    (wireUserText[it.id] ?: attachmentWireMessage(it.text, it.attachments)) == wireText
+                            }
                         } else null
                         val feedId = queued?.id ?: uncertain?.id ?: id
                         val parsed = if (queued != null) AttachmentPrompt(queued.text, queued.attachments)
@@ -1187,6 +1234,7 @@ class OmpEventReducer(initial: ChatSessionUiState, private val clock: () -> Long
             elapsedSec = startedAt?.let { seconds(it) } ?: state.elapsedSec,
             actionText = when { aborted -> "已停止"; runError != null -> "执行失败"; else -> "已完成" }, error = runError)
         startedAt = null
+        runPrefix = null
     }
 
     private fun promptResult(frame: JsonObject) {

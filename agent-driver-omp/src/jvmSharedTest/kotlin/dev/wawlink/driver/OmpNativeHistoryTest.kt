@@ -87,4 +87,52 @@ class OmpNativeHistoryTest {
         assertTrue(items(reducer.state.feed).filterIsInstance<UserMessageItem>().single().accepted)
         assertEquals(SessionStatus.ERROR, reducer.state.status)
     }
+
+    @Test fun interruptedReconnectKeepsUnmatchedOutputWithoutReplayingItIntoAnotherBranch() {
+        val root = entry("""{"id":"root","parentId":null,"type":"message","message":{"role":"user","content":"earlier","timestamp":1}}""")
+        val input = entry("""{"id":"input","parentId":"root","type":"message","message":{"role":"user","content":"send","timestamp":2}}""")
+        val answer = entry("""{"id":"answer","parentId":"input","type":"message","message":{"role":"assistant","responseId":"first-response","timestamp":3,"content":[{"type":"text","text":"complete"}]}}""")
+        val reducer = OmpEventReducer(ChatSessionUiState("main"))
+        reducer.restoreNativeBranch(listOf(root), "root")
+        reducer.reduce(entry("""{"type":"agent_start"}"""))
+        reducer.reduce(entry("""{"type":"message_start","messageId":"user","message":{"role":"user","content":"send","timestamp":2}}"""))
+        reducer.reduce(entry("""{"type":"message_start","messageId":"answer","message":{"role":"assistant","responseId":"first-response","timestamp":3,"content":[{"type":"text","text":"com"}]}}"""))
+        reducer.reduce(entry("""{"type":"message_start","messageId":"interrupted","message":{"role":"assistant","timestamp":4,"content":[{"type":"text","text":"unfinished"}]}}"""))
+        val unfinishedId = items(reducer.state.feed).filterIsInstance<AssistantMessageItem>().last().id
+        val branch = listOf(root, input, answer)
+        reducer.beginNativeBranch("crash", 5)
+        branch.forEach(reducer::appendNativeBranchEntry)
+        reducer.finishNativeBranch("answer")
+        val interrupted = reducer.state.feed.last() as StepGroupNodeItem
+        assertEquals(NodeStatus.STOPPED, interrupted.state)
+        assertEquals(listOf("complete", "unfinished"), items(reducer.state.feed).filterIsInstance<AssistantMessageItem>().map { it.markdownText })
+        assertEquals(AssistantMessageItem(unfinishedId, "unfinished", false), interrupted.children.single())
+        assertNull(reducer.nativeEntryIdForFeedItem(unfinishedId))
+        assertTrue(reducer.nativeFeedItemForEntry("answer") != null)
+        reducer.restoreNativeBranch(branch, "root")
+        assertEquals(listOf("earlier"), items(reducer.state.feed).filterIsInstance<UserMessageItem>().map { it.text })
+        assertTrue(items(reducer.state.feed).none { it is AssistantMessageItem })
+    }
+
+    @Test fun pendingReplayNeverConfusesAnOlderIdenticalMessageWithTheInterruptedSend() {
+        val previous = entry("""{"id":"older","parentId":null,"type":"message","message":{"role":"user","content":"same text","timestamp":10}}""")
+        val admitted = entry("""{"id":"newer","parentId":"older","type":"message","message":{"role":"user","content":"same text","timestamp":25}}""")
+        val pending = FailedPrompt("waiting", "same text", retryable = false)
+        val reducer = OmpEventReducer(ChatSessionUiState("main", failedPrompts = listOf(pending)))
+
+        reducer.beginNativeBranch("crash", 30, pending.id to 20L)
+        reducer.appendNativeBranchEntry(previous)
+        reducer.finishNativeBranch("older")
+        val earlierId = reducer.state.feed.filterIsInstance<UserMessageItem>().single().id
+        assertEquals(listOf(pending), reducer.state.failedPrompts)
+        assertFalse(reducer.hasConfirmedUser(pending.id))
+
+        reducer.beginNativeBranch("retry", 35, pending.id to 20L)
+        reducer.appendNativeBranchEntry(previous)
+        reducer.appendNativeBranchEntry(admitted)
+        reducer.finishNativeBranch("newer")
+        assertEquals(listOf(earlierId, pending.id), reducer.state.feed.filterIsInstance<UserMessageItem>().map { it.id })
+        assertTrue(reducer.state.failedPrompts.isEmpty())
+        assertTrue(reducer.hasConfirmedUser(pending.id))
+    }
 }

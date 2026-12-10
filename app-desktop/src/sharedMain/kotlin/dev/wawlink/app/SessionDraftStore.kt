@@ -1,10 +1,13 @@
 package dev.wawlink.app
 
 import dev.wawlink.protocol.*
+import dev.wawlink.runtime.replaceHostFileDurably
+import dev.wawlink.runtime.syncHostDirectory
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 
@@ -47,14 +50,14 @@ internal class SessionDraftStore(
                 }
                 val source = file(sessionId)
                 if (!source.exists()) return@withContext null
-                val saved = Json.parseToJsonElement(source.readText()).jsonObject
-                val prompt = RestoredSessionPrompt(saved.getValue("text").jsonPrimitive.content,
-                    saved["attachments"]?.jsonArray.orEmpty().map { value ->
-                        val attachment = value.jsonObject
-                        AttachmentFile(attachment.getValue("id").jsonPrimitive.content, attachment.getValue("name").jsonPrimitive.content,
-                            attachment.getValue("path").jsonPrimitive.content, attachment.getValue("mimeType").jsonPrimitive.content,
-                            attachment.getValue("sizeBytes").jsonPrimitive.long, AttachmentSource.valueOf(attachment.getValue("source").jsonPrimitive.content))
-                    })
+                val content = source.readText()
+                if (content.isEmpty()) {
+                    deleteFile(source)
+                    return@withContext null
+                }
+                val prompt = try { decode(content) } catch (invalid: Exception) {
+                    throw quarantine(source, invalid)
+                }
                 synchronized(lock) {
                     if (closed || sessionId in removed) return@withContext null
                     // A newer in-memory value includes an explicitly cleared draft.
@@ -66,6 +69,34 @@ internal class SessionDraftStore(
             onError(IllegalStateException("无法恢复会话草稿", failure))
             null
         }
+    }
+
+    private fun decode(content: String): RestoredSessionPrompt {
+        val saved = Json.parseToJsonElement(content).jsonObject
+        val text = saved.getValue("text").jsonPrimitive
+        require(text.isString) { "text" }
+        return RestoredSessionPrompt(text.content, saved["attachments"]?.jsonArray.orEmpty().map { value ->
+            val attachment = value.jsonObject
+            AttachmentFile(attachment.getValue("id").jsonPrimitive.content, attachment.getValue("name").jsonPrimitive.content,
+                attachment.getValue("path").jsonPrimitive.content, attachment.getValue("mimeType").jsonPrimitive.content,
+                attachment.getValue("sizeBytes").jsonPrimitive.long, AttachmentSource.valueOf(attachment.getValue("source").jsonPrimitive.content))
+        })
+    }
+
+    private fun quarantine(source: File, invalid: Exception): Exception {
+        // Parser excerpts can contain the original draft. Keep bytes privately, not in diagnostics.
+        val preserved = File(directory, "${source.name}.corrupt-${UUID.randomUUID()}")
+        return try {
+            Files.move(source.toPath(), preserved.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            syncHostDirectory(directory)
+            IllegalArgumentException("草稿格式无效（${invalid.javaClass.simpleName}），原文件已隔离：${preserved.name}")
+        } catch (failure: java.io.IOException) {
+            IllegalArgumentException("草稿格式无效，无法完成隔离", failure)
+        }
+    }
+
+    private fun deleteFile(file: File) {
+        if (Files.deleteIfExists(file.toPath())) syncHostDirectory(directory)
     }
 
     override fun update(sessionId: String, prompt: RestoredSessionPrompt) = synchronized(lock) {
@@ -107,11 +138,14 @@ internal class SessionDraftStore(
         val deleted = synchronized(lock) { id in removed }
         if (synchronized(lock) { closed && !flushOnClose }) return
         val target = file(id)
-        if (deleted) { Files.deleteIfExists(target.toPath()); return }
+        if (deleted) {
+            deleteFile(target)
+            directory.listFiles { _, name -> name.startsWith("${target.name}.corrupt-") }?.forEach(::deleteFile)
+            return
+        }
         if (!canPersist(id)) return
         val prompt = snapshot?.prompt ?: return
-        if (prompt.text.isEmpty() && prompt.attachments.isEmpty()) { Files.deleteIfExists(target.toPath()); return }
-        check(directory.isDirectory || directory.mkdirs()) { "无法创建草稿目录" }
+        if (prompt.text.isEmpty() && prompt.attachments.isEmpty()) { deleteFile(target); return }
         val text = buildJsonObject {
             put("text", prompt.text)
             put("attachments", buildJsonArray { prompt.attachments.forEach { attachment -> add(buildJsonObject {
@@ -119,17 +153,11 @@ internal class SessionDraftStore(
                 put("mimeType", attachment.mimeType); put("sizeBytes", attachment.sizeBytes); put("source", attachment.source.name)
             }) } })
         }.toString()
-        val temporary = Files.createTempFile(directory.toPath(), "draft-", ".tmp")
-        try {
-            writeFile(temporary.toFile(), text)
-            val current = synchronized(lock) {
+        replaceHostFileDurably(target, commitIf = {
+            synchronized(lock) {
                 (flushOnClose || !closed) && id !in removed && drafts[id]?.revision == snapshot.revision
-            }
-            if (current && canPersist(id)) {
-                try { Files.move(temporary, target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING) }
-                catch (_: java.nio.file.AtomicMoveNotSupportedException) { Files.move(temporary, target.toPath(), StandardCopyOption.REPLACE_EXISTING) }
-            }
-        } finally { Files.deleteIfExists(temporary) }
+            } && canPersist(id)
+        }) { writeFile(it, text) }
     }
 
     override fun close() {

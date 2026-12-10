@@ -39,6 +39,14 @@ internal fun isApprovalRequest(frame: JsonObject): Boolean {
         options.any { it.jsonPrimitive.contentOrNull == "Approve" || it.jsonPrimitive.contentOrNull == "Approve Once" }
 }
 
+data class OmpRecoveredSession(val id: String, val containerId: String, val workspace: String, val title: String,
+    val updatedAt: Long, val pending: Boolean, val deleted: Boolean)
+
+data class OmpLegacyRecoveryResult(val sessions: List<OmpRecoveredSession>, val offline: Boolean, val failures: List<Throwable>)
+
+private fun OmpAdmission.recovered() = OmpRecoveredSession(id, containerId, workspace, title, updatedAt,
+    pending = stage == OmpAdmissionStage.PENDING, deleted = stage == OmpAdmissionStage.DELETED)
+
 data class OmpRuntimeIssue(val id: Long, val containerId: String, val message: String, val stopGeneration: Long)
 
 internal class OmpProcessStoppedException : IllegalStateException("OMP 进程已主动暂停，请重试")
@@ -56,6 +64,48 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
     private val resourceRepositories = LinkedHashMap<Triple<String, String?, String?>, OmpAgentManagementRepository>()
     private val guestFiles = LinkedHashMap<String, OmpGuestFiles>()
     private val repairs = java.util.concurrent.ConcurrentHashMap<String, Any>()
+    private val admissions = OmpAdmissionStore(dataDir)
+
+    /** Cold start reads only the small host admission records, never controllers or chat files. */
+    fun recoveredSessionMetadata(): List<Result<OmpRecoveredSession>> = admissions.scan().map { result -> result.map { it.recovered() } }
+
+    suspend fun recoverLegacySessions(knownIds: Set<String>): OmpLegacyRecoveryResult = withContext(Dispatchers.IO) {
+        val directory = File(dataDir, "omp-sessions")
+        if (!directory.exists()) return@withContext OmpLegacyRecoveryResult(emptyList(), false, emptyList())
+        val metadata = checkNotNull(directory.listFiles { _, name -> name.endsWith(".json") }) { "无法枚举会话元数据" }
+        val recovered = ArrayList<OmpRecoveredSession>()
+        val failures = ArrayList<Throwable>()
+        var offline = false
+        val knownNames = knownIds.mapTo(hashSetOf()) { "${safeId(it)}.json" }
+        for (file in metadata) {
+            currentCoroutineContext().ensureActive()
+            if (file.name in knownNames || !Files.isRegularFile(file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
+            try {
+                val row = DriverJson.parseToJsonElement(file.readText()).jsonObject
+                val id = row.string("id")
+                require(id.isNotBlank() && file == metadataFile(id)) { "会话元数据身份不匹配" }
+                if (admissions.read(id) != null) continue
+                val containerId = row.string("containerId")
+                val container = runtime.containers.value.firstOrNull { it.config.id == containerId } ?: continue
+                val workspace = normalizeGuest(row.string("workspace"))
+                val journal = journalFile(id)
+                val proved = hasRecoveredUserMessage(journal, payloadFile(id)) || if (container.running) {
+                    files(containerId).session(container.stopGeneration, runningOnly = true).hasNativeRecoveryEvidence(
+                        guestSessionDirectory(containerId, id), row["sessionFile"]?.jsonPrimitive?.contentOrNull)
+                } else { offline = true; false }
+                if (!proved) continue
+                val checkpoint = OmpAdmission(id, containerId, workspace, row.string("title", "新会话"),
+                    maxOf(file.lastModified(), journal.lastModified()), OmpAdmissionStage.ACCEPTED)
+                val committed = admissions.write(checkpoint)
+                if (committed.stage == OmpAdmissionStage.ACCEPTED) recovered.add(committed.recovered())
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: OmpProcessStoppedException) { offline = true }
+            catch (failure: Exception) {
+                failures.add(IllegalStateException("无法验证本地会话 ${file.name}：${ompIoDiagnostic(failure)}"))
+            }
+        }
+        OmpLegacyRecoveryResult(recovered, offline, failures)
+    }
 
     @Synchronized
     private fun files(containerId: String): OmpGuestFiles {
@@ -181,6 +231,8 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                 .forEach { copyOwnedTree(files, native.substringBeforeLast('/') + "/" + it.name, files, "$destination/${it.name}") }
             files.rewriteHistory(target, source.workspace, title)
             writeMetadata(newId, source.containerId, source.workspace, title, target)
+            admissions.write(OmpAdmission(newId, source.containerId, source.workspace, title,
+                System.currentTimeMillis(), OmpAdmissionStage.ACCEPTED))
             session(newId, source.containerId, source.workspace, title, source.state.value.autoApprove)
         } catch (failure: Throwable) {
             withContext(NonCancellable) { runCatching { files.delete(destination, recursive = true) } }
@@ -206,6 +258,9 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
             if (history != null) destinationFiles.rewriteHistory(history, destinationWorkspace, title, UUID.randomUUID().toString(), source.sessionFile)
             source.copyJournalTo(newId)
             writeMetadata(newId, containerId, destinationWorkspace, title, history)
+            journalFile(newId).takeIf(File::isFile)?.let { OmpSessionJournal(it, payloadFile(newId)).sync() }
+            admissions.write(OmpAdmission(newId, containerId, destinationWorkspace, title,
+                System.currentTimeMillis(), OmpAdmissionStage.ACCEPTED))
             session(newId, containerId, destinationWorkspace, title, autoApprove = source.state.value.autoApprove)
         }
     }
@@ -232,6 +287,7 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
         val newPath = newestHistory(destinationFiles, newDirectory)
         newPath?.let { destinationFiles.rewriteHistory(it, nextWorkspace, title) }
         writeMetadata(id, containerId, nextWorkspace, title, newPath)
+        admissions.read(id)?.let { admissions.write(it.copy(containerId = containerId, workspace = nextWorkspace, title = title)) }
         synchronized(this@OmpProcessPool) { sessions.remove(id) }
         source.dispose()
         if (differentContainer) sourceFiles.delete(oldDirectory, recursive = true)
@@ -239,6 +295,7 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
     }
 
     suspend fun deleteSession(id: String, startContainerIfUntouched: Boolean = true) = withContext(Dispatchers.IO) {
+        val checkpointWithoutMetadata = if (startContainerIfUntouched && !metadataFile(id).exists()) admissions.read(id) else null
         val source = synchronized(this@OmpProcessPool) { sessions.remove(id) }
             ?: if (metadataFile(id).exists()) loadExisting(id) else null
         if (source != null) {
@@ -247,6 +304,9 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                 source.stopAccepting()
                 source.park()
                 source.dispose()
+                val admission = admissions.read(id)
+                admissions.write(OmpAdmission(id, source.containerId, source.workspace, source.state.value.title,
+                    System.currentTimeMillis(), OmpAdmissionStage.DELETED, admission?.promptId))
                 synchronized(this@OmpProcessPool) { sessions.remove(id) }
                 files.delete(guestSessionDirectory(source.containerId, id), recursive = true)
             } else {
@@ -255,8 +315,13 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                 val cleanupGuest = source.hasGuestDirectory()
                 source.dispose()
                 synchronized(this@OmpProcessPool) { sessions.remove(id) }
+                // Never erase a dispatch checkpoint or its evidence during provisional cleanup.
+                check(admissions.read(id) == null) { "不能自动丢弃已发送的会话" }
                 if (cleanupGuest) files(source.containerId).session().delete(guestSessionDirectory(source.containerId, id), recursive = true)
             }
+        }
+        if (source == null && checkpointWithoutMetadata != null) {
+            admissions.write(checkpointWithoutMetadata.copy(stage = OmpAdmissionStage.DELETED, promptId = null))
         }
         val ownedBridges = synchronized(this@OmpProcessPool) {
             val removed = managementRepositories.filterKeys { it.third == id }.values.toList() +
@@ -451,6 +516,11 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
         private val answeringApprovals = HashSet<String>()
         private val loadingSlashCommands = AtomicBoolean()
         private val journal = OmpSessionJournal(journalFile(id), payloadFile(id))
+        // Read and update only on the actor or with stateMutex held.
+        private var admission: OmpAdmission? = null
+        private var latestSubmissionId: String? = null
+        private var recoveredPromptQueue = PromptQueue.STEERING
+        private var recoveredOriginalAttachments: List<AttachmentFile>? = null
         private val detailRecords = LinkedHashMap<String, ArchivedRecordItem>()
         @Volatile private var needsNativeRecovery = false
         private val reducer = OmpEventReducer(ChatSessionUiState(id = id, title = title, workspace = workspace, autoApprove = initialAutoApprove, modelLoading = true))
@@ -547,8 +617,10 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
             actionJob = sessionScope.launch {
                 try {
                     stateMutex.withLock {
+                        admission = admissions.read(id)
                         val lastRecordedAt = replayJournal()
-                        needsNativeRecovery = needsNativeRecovery || reducer.state.isRunning || storageFailure != null
+                        recoverAdmission()
+                        needsNativeRecovery = needsNativeRecovery || reducer.hasUnsettledRun || reducer.state.isRunning || storageFailure != null
                         if (!hasExecutionPreference) recordLocal(buildJsonObject { put("action", "auto"); put("enabled", initialAutoApprove) })
                         // No child from a previous host lifetime is owned by this controller.
                         reducer.update { it.copy(id = id, title = title, workspace = workspace,
@@ -747,7 +819,6 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                 if (cancelled()) return
                 val dispatchText = synchronized(presentationLock) {
                     if (prompt.id !in outgoingPrompts) return
-                    prompt.dispatching = true
                     prompt.text
                 }
                 val message = if (dispatchText == originalText) prepared.first else attachmentWireMessage(dispatchText, prepared.second)
@@ -755,15 +826,19 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                 local(buildJsonObject { put("action", "raw_input"); put("promptId", prompt.id); put("text", dispatchText) })
                 val nativeSlash = message.startsWith("/") && prompt.attachments.isEmpty()
                 if (running && !nativeSlash) {
+                    synchronized(presentationLock) { prompt.dispatching = true }
                     enqueue(dispatchText, prepared.second, prepared.third, prompt.id, prompt.position, prompt.queue, message)
                 } else {
                     if (!running) startedNanos = System.nanoTime()
-                    local(buildJsonObject {
+                    stateMutex.withLock { recordLocal(buildJsonObject {
                         put("action", "user"); put("localId", prompt.id); put("text", dispatchText); put("wireMessage", message)
                         put("timestamp", prompt.timestamp); put("attachments", attachmentsJson(prepared.second))
+                        if (admission == null && prompt.attachments != prepared.second) put("originalAttachments", attachmentsJson(prompt.attachments))
+                        put("queue", prompt.queue.wireName)
                         put("position", positionJson(prompt.position))
                         if (running) put("preserveRun", true)
-                    })
+                    }, initialPrompt = prompt) }
+                    synchronized(presentationLock) { prompt.dispatching = true }
                     command("prompt", buildJsonObject {
                         put("message", message); if (prepared.third.isNotEmpty()) put("images", prepared.third)
                         put("streamingBehavior", if (prompt.queue == PromptQueue.STEERING) "steer" else "followUp")
@@ -773,13 +848,13 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                 currentCoroutineContext().ensureActive()
                 if (!runtime.wasInterrupted(containerId, prompt.containerStopGeneration) && prompt.generation == stopGeneration.get()) throw cancellation
                 if (!cancelled()) completePrompt(prompt.id)
-                if (!prompt.queued) local(buildJsonObject { put("action", "prompt_cancelled"); put("promptId", prompt.id) })
+                if (!prompt.queued) recordStoppedSubmission(prompt)
                 local(buildJsonObject { put("action", "stopped") })
             }
             catch (failure: Exception) {
                 if (failure is OmpProcessStoppedException || prompt.generation != stopGeneration.get() || runtime.wasInterrupted(containerId, prompt.containerStopGeneration)) {
                     if (!cancelled()) completePrompt(prompt.id)
-                    if (!prompt.queued) local(buildJsonObject { put("action", "prompt_cancelled"); put("promptId", prompt.id) })
+                    if (!prompt.queued) recordStoppedSubmission(prompt)
                 } else rejectPrompt(prompt.id, failure.message ?: failure.javaClass.simpleName)
             }
         }
@@ -1162,7 +1237,7 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
         }
 
         private suspend fun requestExplorer(attempt: ChatAttempt, op: String, parameters: JsonObject,
-                                            childSnapshot: ((OmpChildSnapshot) -> Unit)? = null): JsonObject {
+                                            childSnapshot: ((OmpChildSnapshot) -> Unit)? = null, preserveInterruption: Boolean = false): JsonObject {
             checkCurrent(attempt)
             parameters["instance"]?.let {
                 if (it != JsonPrimitive(attempt.managementInstance)) throw OmpProcessStoppedException()
@@ -1220,7 +1295,7 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                     if (kind == OmpHistoryArtifactKind.DETAIL) {
                         check(parameters["entryId"] == response["entryId"] && parameters["version"] == response["version"])
                     }
-                    importHistoryArtifact(attempt, "$directory/$artifact", response, kind)
+                    importHistoryArtifact(attempt, "$directory/$artifact", response, kind, preserveInterruption)
                 }
                 return response
             } finally {
@@ -1237,12 +1312,13 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
             command("get_session_stats", expectedAttempt = attempt)
         }
 
-        private suspend fun replayNativeBranch(attempt: ChatAttempt, position: JsonObject) {
-            requestExplorer(attempt, "explorer_history_replay", position)
+        private suspend fun replayNativeBranch(attempt: ChatAttempt, position: JsonObject, preserveInterruption: Boolean = false) {
+            requestExplorer(attempt, "explorer_history_replay", position, preserveInterruption = preserveInterruption)
             command("get_state", expectedAttempt = attempt)
         }
 
-        private suspend fun importHistoryArtifact(attempt: ChatAttempt, path: String, response: JsonObject, kind: OmpHistoryArtifactKind) = withContext(Dispatchers.IO) {
+        private suspend fun importHistoryArtifact(attempt: ChatAttempt, path: String, response: JsonObject, kind: OmpHistoryArtifactKind,
+            preserveInterruption: Boolean) = withContext(Dispatchers.IO) {
             val temporary = journal.temporary()
             try {
                 temporary.outputStream().buffered().use { output ->
@@ -1270,8 +1346,15 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                             put("action", "native_artifact"); put("kind", kind.name)
                             put("descriptor", JsonObject(response.filterKeys { it in setOf("sessionId", "leafId", "instance", "entryCount") }))
                             put("offset", archived.offset); put("byteLength", archived.length)
+                            if (preserveInterruption) {
+                                put("preserveInterruption", true)
+                                admission?.takeIf { it.stage == OmpAdmissionStage.PENDING }?.let {
+                                    put("pendingPromptId", it.promptId); put("pendingSentAt", it.updatedAt)
+                                }
+                            }
                         })
                         if (kind == OmpHistoryArtifactKind.BRANCH) {
+                            commitAdmission()
                             needsNativeRecovery = false
                             requests.clear()
                         }
@@ -1295,7 +1378,11 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
             }
             // Validate the durable artifact before replacing the current branch.
             readOmpHistoryArtifact(file, span, descriptor, kind) { _, _ -> }
-            reducer.beginNativeBranch()
+            val interruption = frame.string("localId").takeIf { frame["preserveInterruption"]?.jsonPrimitive?.booleanOrNull == true }
+            val pending = frame["pendingPromptId"]?.jsonPrimitive?.contentOrNull?.let { promptId ->
+                frame["pendingSentAt"]?.jsonPrimitive?.longOrNull?.let { sentAt -> promptId to sentAt }
+            }
+            reducer.beginNativeBranch(interruption, frame["_wawlinkAtMillis"]?.jsonPrimitive?.longOrNull ?: 0L, pending)
             readOmpHistoryArtifact(file, span, descriptor, kind, validatePayload = false) { metadata, payload ->
                 appendNativeRecord(file, checkNotNull(payload), ArchivedRecordSource.PAYLOAD, metadata)
             }
@@ -1431,6 +1518,10 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
             files.mkdirs("$directory/management")
             prepareContainerFeatureSupport(runtime, containerId)
             val history = newestHistory(files, directory)
+            val recoverHistory = stateMutex.withLock {
+                needsNativeRecovery || reducer.hasUnsettledRun || admission?.stage == OmpAdmissionStage.PENDING
+            }
+            val preserveInterruption = recoverHistory && (sessionFile == null || sessionFile == history)
             sessionFile = history
             val args = mutableListOf("/usr/local/bin/omp", "--mode", "rpc-ui", "--cwd", workspace, "--session-dir", guestSessionDirectory(containerId, id), "--approval-mode", if (state.value.autoApprove) "yolo" else "always-ask")
             sessionFile?.let { args += listOf("--resume", it) }
@@ -1536,9 +1627,9 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                 command("get_state")
                 command("get_available_commands")
                 command("get_session_stats")
-                if (history != null && (backendState.feed.isEmpty() || needsNativeRecovery)) {
+                if (history != null && (backendState.feed.isEmpty() || recoverHistory)) {
                     // The saved native branch can contain entries admitted just before a host crash.
-                    replayNativeBranch(attempt, buildJsonObject { put("sessionId", JsonNull) })
+                    replayNativeBranch(attempt, buildJsonObject { put("sessionId", JsonNull) }, preserveInterruption)
                 }
                 for ((index, queued) in restoredQueue.withIndex()) {
                     if (interrupted(attempt) || startupGeneration != stopGeneration.get()) {
@@ -1750,6 +1841,7 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                     (frame.string("id").startsWith("hb-") || frame.string("command") == "get_available_commands"))
                 if (raw == null || !durable) reduceNative(if (durable) appendJournal(frame) else frame)
                 else receiveArchived(frame, raw)
+                if (type in admissionEvents) commitAdmission()
                 val automatic = type == "extension_ui_request" && reducer.state.autoApprove && isApprovalRequest(frame)
                 if (!automatic) publishState()
                 automatic
@@ -1762,6 +1854,7 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                 if (frame["success"]?.jsonPrimitive?.booleanOrNull == false) rejectPrompt(frame.string("id"), frame.string("error", "OMP 请求失败"), confirmedRejection = true)
                 else if (frame.string("command") == "follow_up" || frame.string("command") == "steer") completePrompt(frame.string("id"))
                 else if (frame.string("command") == "prompt" && frame["data"]?.jsonObject?.get("agentInvoked")?.jsonPrimitive?.booleanOrNull == false) {
+                    stateMutex.withLock { clearAdmission(frame.string("id")) }
                     completePrompt(frame.string("id"))
                     sessionScope.launch {
                         runCatching { command("get_state", expectedAttempt = attempt) }.onFailure { if (it !is CancellationException && activeAttempt === attempt && !interrupted(attempt) && process != null) fail(it) }
@@ -1771,7 +1864,10 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
             if (type == "prompt_result") {
                 if (frame["agentInvoked"]?.jsonPrimitive?.booleanOrNull == false && frame.string("status") == "error") {
                     rejectPrompt(frame.string("id"), frame["error"]?.jsonObject?.string("message", "消息发送失败") ?: "消息发送失败", confirmedRejection = true)
-                } else completePrompt(frame.string("id"))
+                } else {
+                    if (frame["agentInvoked"]?.jsonPrimitive?.booleanOrNull == false) stateMutex.withLock { clearAdmission(frame.string("id")) }
+                    completePrompt(frame.string("id"))
+                }
             }
             if (type == "ready") { hasStartedRpc = true; attempt.nativeReady = true; attempt.ready.complete(frame) }
             if (type == "response") attempt.pending[frame.string("id")]?.complete(frame)
@@ -1934,6 +2030,7 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
 
         private suspend fun rejectPrompt(id: String, message: String, confirmedRejection: Boolean = false) = stateMutex.withLock {
             val prompt = synchronized(presentationLock) { outgoingPrompts.remove(id) } ?: return@withLock
+            if (!prompt.dispatching || confirmedRejection) clearAdmission(id)
             recordLocal(buildJsonObject {
                 put("action", if (reducer.hasConfirmedUser(id)) "operation_error" else "prompt_failed")
                 put("promptId", id); put("message", message); put("settled", backendSettled)
@@ -1949,10 +2046,62 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
 
         private suspend fun local(payload: JsonObject) = stateMutex.withLock { recordLocal(payload) }
 
-        private fun recordLocal(payload: JsonObject) {
+        private fun commitAdmission() {
+            val pending = admission?.takeIf { it.stage == OmpAdmissionStage.PENDING } ?: return
+            if (pending.promptId?.let(reducer::hasConfirmedUser) != true && latestSubmissionId?.let(reducer::hasConfirmedUser) != true) return
+            try {
+                journal.sync()
+                admission = admissions.write(pending.copy(stage = OmpAdmissionStage.ACCEPTED, promptId = null))
+            } catch (failure: Exception) { journalFailure(failure) }
+        }
+
+        private fun clearAdmission(promptId: String) {
+            if (admission?.stage != OmpAdmissionStage.PENDING || admission?.promptId != promptId || reducer.hasConfirmedUser(promptId)) return
+            try { if (admissions.clearPending(id, promptId)) admission = null }
+            catch (failure: Exception) { journalFailure(failure) }
+        }
+
+        private fun recoverAdmission() {
+            val pending = admission?.takeIf { it.stage == OmpAdmissionStage.PENDING } ?: return
+            val promptId = checkNotNull(pending.promptId)
+            if (reducer.hasConfirmedUser(promptId) || latestSubmissionId?.let(reducer::hasConfirmedUser) == true) { commitAdmission(); return }
+            val failed = reducer.state.failedPrompts.firstOrNull { it.id == promptId }
+            if (failed?.retryable == true) { clearAdmission(promptId); return }
+            if (failed != null) return
+            val prompt = findUserMessage(reducer.state.feed, promptId)
+            if (prompt != null) markUnconfirmed(promptId, prompt.text, recoveredOriginalAttachments ?: prompt.attachments, recoveredPromptQueue)
+            else reducer.update { it.copy(error = "首条消息发送结果未确认，本地未保留发送内容，请先核对历史") }
+        }
+
+        private suspend fun recordStoppedSubmission(prompt: OutgoingPrompt) = stateMutex.withLock {
+            if (prompt.dispatching && admission?.stage == OmpAdmissionStage.PENDING && admission?.promptId == prompt.id &&
+                !reducer.hasConfirmedUser(prompt.id)) markUnconfirmed(prompt.id, prompt.text, prompt.attachments, prompt.queue)
+            else {
+                if (!prompt.dispatching) clearAdmission(prompt.id)
+                recordLocal(buildJsonObject { put("action", "prompt_cancelled"); put("promptId", prompt.id) })
+            }
+        }
+
+        private fun markUnconfirmed(promptId: String, text: String, attachments: List<AttachmentFile>, queue: PromptQueue) = recordLocal(buildJsonObject {
+            put("action", "prompt_failed"); put("promptId", promptId)
+            put("text", text); put("attachments", attachmentsJson(attachments)); put("queue", queue.wireName)
+            put("retryable", false)
+        })
+
+        private fun recordLocal(payload: JsonObject, initialPrompt: OutgoingPrompt? = null) {
+            val preparing = initialPrompt != null && admission == null
             val frame = appendJournal(buildJsonObject {
                 put("type", "wawlink_local"); put("localId", UUID.randomUUID().toString()); payload.forEach { (key, value) -> put(key, value) }
-            })
+            }, required = preparing)
+            if (initialPrompt != null) {
+                check(admission?.stage != OmpAdmissionStage.DELETED) { "会话已删除" }
+                if (preparing) {
+                    journal.sync()
+                    admission = admissions.write(OmpAdmission(id, containerId, workspace, reducer.state.title,
+                        frame.getValue("_wawlinkAtMillis").jsonPrimitive.long, OmpAdmissionStage.PENDING, initialPrompt.id))
+                    check(admission?.stage != OmpAdmissionStage.DELETED) { "会话已删除" }
+                }
+            }
             applyLocal(frame)
             synchronized(presentationLock) {
                 val promptId = when (frame.string("action")) {
@@ -1984,7 +2133,7 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
 
         private fun applyLocal(frame: JsonObject) {
             val action = frame.string("action")
-            if (action == "error" || action == "operation_error" || action == "prompt_failed") dismissedRunError = null
+            if (action == "error" || action == "operation_error" || (action == "prompt_failed" && "message" in frame)) dismissedRunError = null
             when (action) {
                 "raw_input" -> reducer.rememberUserText(frame.string("promptId"), frame.string("text"))
                 "native_branch" -> reducer.restoreNativeBranch((frame["entries"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }, frame["leafId"]?.jsonPrimitive?.contentOrNull)
@@ -1995,11 +2144,18 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                     applyArchivedFrame(recorded, journal.payloads, frame.archivedSpan(), ArchivedRecordSource.PAYLOAD)
                 }
                 "user" -> {
+                    latestSubmissionId = frame.string("localId")
+                    if (admission?.promptId == latestSubmissionId) {
+                        recoveredPromptQueue = PromptQueue.entries.firstOrNull { it.wireName == frame.string("queue") } ?: PromptQueue.STEERING
+                        recoveredOriginalAttachments = frame["originalAttachments"]?.let(::parseAttachments)
+                    }
+                    val newRun = frame["preserveRun"]?.jsonPrimitive?.booleanOrNull != true
+                    if (newRun) reducer.beginRun()
                     val position = frame["position"] as? JsonObject
                     val prompt = localAttachmentPrompt(frame, frame.string("localId"))
                     reducer.addUserMessage(UserMessageItem(frame.string("localId"), prompt.text, prompt.attachments,
                         frame["timestamp"]?.jsonPrimitive?.longOrNull ?: 0, accepted = false), position?.let(::parsePosition) ?: reducer.currentUserPosition())
-                    if (frame["preserveRun"]?.jsonPrimitive?.booleanOrNull != true)
+                    if (newRun)
                         reducer.update { it.copy(status = SessionStatus.RUNNING, error = null, actionText = "正在处理", elapsedSec = 0) }
                 }
                 "prompt_cancelled" -> if (!reducer.hasConfirmedUser(frame.string("promptId"))) reducer.update {
@@ -2010,7 +2166,7 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
                     queuedPrompts = it.queuedPrompts.filterNot { queued -> queued.id == frame.string("promptId") },
                     status = if (frame["settled"]?.jsonPrimitive?.booleanOrNull == true) SessionStatus.ERROR else it.status,
                     actionText = if (frame["settled"]?.jsonPrimitive?.booleanOrNull == true) "发送失败" else it.actionText,
-                    error = frame.string("message"),
+                    error = frame["message"]?.jsonPrimitive?.contentOrNull ?: it.error,
                     failedPrompts = if (frame["text"] == null || reducer.hasConfirmedUser(frame.string("promptId"))) it.failedPrompts else
                         it.failedPrompts.filterNot { failed -> failed.id == frame.string("promptId") } +
                             FailedPrompt(frame.string("promptId"), frame.string("text"), parseAttachments(frame["attachments"]),
@@ -2152,10 +2308,10 @@ class OmpProcessPool(val runtime: ContainerRuntime, val dataDir: File, private v
             }) }
         }
 
-        private fun appendJournal(frame: JsonObject): JsonObject {
+        private fun appendJournal(frame: JsonObject, required: Boolean = false): JsonObject {
             val recorded = JsonObject(frame + ("_wawlinkAtMillis" to JsonPrimitive(System.currentTimeMillis())))
             try { journal.append(recorded) }
-            catch (failure: Exception) { journalFailure(failure) }
+            catch (failure: Exception) { if (required) throw failure; journalFailure(failure) }
             return recorded
         }
 
@@ -2273,7 +2429,18 @@ internal fun thinkingWire(level: ThinkingLevel): String = when (level) {
     ThinkingLevel.MAX -> "max"
 }
 
-private fun safeId(value: String): String = MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
+internal fun safeId(value: String): String = MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
+
+private val admissionEvents = setOf("message_start", "message_end", "agent_end", "session_settled", "prompt_result", "response")
+
+private fun findUserMessage(feed: List<FeedItem>, id: String): UserMessageItem? {
+    for (node in feed) when (node) {
+        is UserMessageItem -> if (node.id == id) return node
+        is StepGroupNodeItem -> findUserMessage(node.children, id)?.let { return it }
+        else -> Unit
+    }
+    return null
+}
 private fun normalizeGuest(value: String): String {
     require(value.startsWith('/') && !value.contains('\u0000')) { "工作区必须是容器内绝对路径" }
     val parts = value.split('/').filter { it.isNotEmpty() && it != "." }

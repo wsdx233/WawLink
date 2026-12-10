@@ -594,6 +594,9 @@ internal fun EmptyHost(text: String, icon: String = "forum", description: String
             FeatureCardsSettings(app)
             SectionLabel("会话", "forum")
             HostRow("新会话默认免审批", icon = "bolt") { Switch(defaultAutoApprove, app::updateDefaultAutoApprove) }
+            HostRow("找回会话", "查找未列出的本地会话", "restore", onClick = { app.launch { app.recoverLostSessions() } }) {
+                Symbol("chevron_right")
+            }
             if (app.isAndroid) {
                 val taskNotifications by app.taskNotifications.collectAsState()
                 HostRow("任务通知", icon = "notifications") {

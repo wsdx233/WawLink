@@ -4,6 +4,9 @@ import java.io.File
 import java.io.OutputStream
 import java.io.RandomAccessFile
 import kotlinx.serialization.json.JsonObject
+import java.nio.channels.FileChannel
+import java.nio.file.StandardOpenOption
+import dev.wawlink.runtime.syncHostDirectory
 
 /** Adjacent private files: JSONL control history and immutable byte ranges referenced by it. */
 internal class OmpSessionJournal(val events: File, val payloads: File) {
@@ -11,6 +14,12 @@ internal class OmpSessionJournal(val events: File, val payloads: File) {
 
     fun append(frame: JsonObject) {
         append(events, prepareJournal = true) { writeOmpJournalRecord(it, frame) }
+    }
+
+    fun sync() {
+        if (payloads.isFile) FileChannel.open(payloads.toPath(), StandardOpenOption.WRITE).use { it.force(true) }
+        FileChannel.open(events.toPath(), StandardOpenOption.WRITE).use { it.force(true) }
+        syncHostDirectory(events.parentFile)
     }
 
     fun archive(source: File, range: OmpByteRange): OmpByteRange {

@@ -3,6 +3,7 @@ package dev.wawlink.app
 import dev.wawlink.driver.OmpProcessPool
 import dev.wawlink.driver.OmpInstallation
 import dev.wawlink.driver.OmpInstallationState
+import dev.wawlink.driver.OmpRecoveredSession
 import dev.wawlink.protocol.*
 import dev.wawlink.runtime.*
 import dev.wawlink.ui.ComposerDraftRegistry
@@ -15,6 +16,7 @@ import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
+import kotlinx.coroutines.sync.Mutex
 data class HostImportFile(val name: String, val openInput: () -> java.io.InputStream)
 
 interface HostFiles {
@@ -126,6 +128,9 @@ internal class ToolchainChange(val toolId: String, val job: Job)
 class AppCoordinator(val runtime: ContainerRuntime, val pool: OmpProcessPool, val dataDir: File, val isAndroid: Boolean = false) : AutoCloseable {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val persistenceLock = Any()
+    private val sessionIndex = File(dataDir, "sessions.properties")
+    private var sessionIndexReadable = true
+    private val sessionRecovery = Mutex()
     private val records = MutableStateFlow<List<SessionRecord>>(emptyList())
     internal val drafts = SessionDraftStore(dataDir, { id -> records.value.any { it.id == id } && id !in provisionalSessions }, ::showError)
     internal val composerDrafts = ComposerDraftRegistry()
@@ -205,23 +210,15 @@ class AppCoordinator(val runtime: ContainerRuntime, val pool: OmpProcessPool, va
                     KeepAliveFloatingWindowMode.valueOf(p.getProperty("keepAlive.floatingWindowMode", KeepAliveFloatingWindowMode.BALL.name))
                 }.getOrDefault(KeepAliveFloatingWindowMode.BALL),
             )
-            val metadata = Properties()
-            File(dataDir, "sessions.properties").takeIf { it.exists() }?.inputStream()?.use(metadata::load)
-            records.value = metadata.getProperty("ids", "").split(',').filter { it.isNotBlank() }.map { id ->
-                SessionRecord(
-                    id = id,
-                    title = metadata.getProperty("$id.title", "新会话"),
-                    containerId = metadata.getProperty("$id.container", ""),
-                    workspace = metadata.getProperty("$id.workspace", "/workspace"),
-                    pinned = metadata.getProperty("$id.pinned").toBoolean(),
-                    archived = metadata.getProperty("$id.archived").toBoolean(),
-                    updatedAt = metadata.getProperty("$id.updated", "0").toLong(),
-                    // Older records have no provenance; their saved titles must remain explicit.
-                    titleSource = SessionTitleSource.entries.firstOrNull { it.name == metadata.getProperty("$id.titleSource") }
-                        ?: SessionTitleSource.MANUAL,
-                )
-            }
-        } catch (e: Exception) { showError(e) }
+        } catch (failure: Exception) { showError(failure) }
+        val indexed = loadSessionIndex()
+        val recovered = pool.recoveredSessionMetadata().mapNotNull { it.onFailure(::showError).getOrNull() }
+        val deleted = recovered.filter { it.deleted }.mapTo(hashSetOf()) { it.id }
+        val indexedIds = indexed.mapTo(hashSetOf()) { it.id }
+        records.value = indexed.filterNot { it.id in deleted } + recovered.filter { !it.deleted && it.id !in indexedIds }.map(::recoveredRecord)
+        sessionStates.value = recovered.filter { it.pending }.associate { row ->
+            row.id to ChatSessionUiState(row.id, status = SessionStatus.STOPPED, actionText = "发送结果待核对")
+        }
         scope.launch {
             combine(pool.runtimeIssues, runtime.containers) { issues, _ -> issues }.collect { issues ->
                 synchronized(ompSetupLock) {
@@ -487,7 +484,63 @@ class AppCoordinator(val runtime: ContainerRuntime, val pool: OmpProcessPool, va
     fun hasSession(id: String): Boolean = records.value.any { it.id == id }
 
     internal fun isEmptyDraft(session: HomeSession): Boolean = session.record.id in provisionalSessions &&
-        latestUserId(session.state.feed) == null && session.state.queuedPrompts.isEmpty()
+        !hasSubmittedContent(session.state)
+
+    private fun hasSubmittedContent(state: ChatSessionUiState): Boolean = latestUserId(state.feed) != null ||
+        state.queuedPrompts.isNotEmpty() || state.failedPrompts.any { !it.retryable }
+
+    private fun loadSessionIndex(): List<SessionRecord> = try {
+        if (!sessionIndex.exists()) emptyList() else {
+            val metadata = Properties().apply { sessionIndex.inputStream().use(::load) }
+            requireNotNull(metadata.getProperty("ids")) { "缺少会话 ID 列表" }.split(',').filter(String::isNotBlank).distinct().mapNotNull { id ->
+                try {
+                    SessionRecord(id, metadata.getProperty("$id.title", "新会话"),
+                        requireNotNull(metadata.getProperty("$id.container")) { "会话缺少绑定容器" },
+                        metadata.getProperty("$id.workspace", "/workspace"),
+                        pinned = metadata.getProperty("$id.pinned").toBoolean(), archived = metadata.getProperty("$id.archived").toBoolean(),
+                        updatedAt = metadata.getProperty("$id.updated", "0").toLong(),
+                        titleSource = SessionTitleSource.entries.firstOrNull { it.name == metadata.getProperty("$id.titleSource") } ?: SessionTitleSource.MANUAL)
+                } catch (failure: IllegalArgumentException) { sessionIndexFailure(failure); null }
+            }
+        }
+    } catch (failure: Exception) { sessionIndexFailure(failure); emptyList() }
+
+    private fun sessionIndexFailure(failure: Throwable) {
+        if (sessionIndexReadable) showError(IllegalStateException("无法完整读取会话索引，原文件已保留", failure))
+        sessionIndexReadable = false
+    }
+
+    private fun recoveredRecord(row: OmpRecoveredSession) = SessionRecord(row.id, row.title, row.containerId, row.workspace,
+        updatedAt = row.updatedAt, titleSource = if (row.title == "新会话") SessionTitleSource.PENDING else SessionTitleSource.MANUAL)
+
+    internal suspend fun recoverLostSessions(): Int {
+        if (!sessionRecovery.tryLock()) return 0
+        try {
+            val result = pool.recoverLegacySessions(records.value.mapTo(hashSetOf()) { it.id })
+            val recovered = result.sessions.map(::recoveredRecord)
+            records.update { current ->
+                val known = current.mapTo(hashSetOf()) { it.id }
+                current + recovered.filter { known.add(it.id) }
+            }
+            synchronized(persistenceLock) {
+                if (!sessionIndexReadable && records.value.any { it.id !in provisionalSessions }) {
+                    val preserved = File(dataDir, "sessions.properties.corrupt-${UUID.randomUUID()}")
+                    replaceHostFileDurably(preserved) { sessionIndex.copyTo(it, overwrite = true) }
+                    sessionIndexReadable = true
+                    try { persistSessions() } catch (failure: Exception) {
+                        sessionIndexReadable = false
+                        throw failure
+                    }
+                } else if (recovered.isNotEmpty()) persistSessions()
+            }
+            report(buildString {
+                append(if (recovered.isEmpty()) "没有找到可恢复的会话" else "已找回 ${recovered.size} 个会话")
+                if (result.offline) append("；可启动相关容器后再次查找")
+            })
+            result.failures.forEach(::showError)
+            return recovered.size
+        } finally { sessionRecovery.unlock() }
+    }
 
     fun currentContainerId(): String? = runtime.containers.value.let { items ->
         (items.firstOrNull { it.config.isDefault } ?: items.firstOrNull())?.config?.id
@@ -512,7 +565,7 @@ class AppCoordinator(val runtime: ContainerRuntime, val pool: OmpProcessPool, va
         synchronized(controllers) {
             if (id !in provisionalSessions || id !in backgroundDrafts) return
             val state = controllers[id]?.state?.value ?: sessionStates.value[id]
-            if (state != null && (latestUserId(state.feed) != null || state.queuedPrompts.isNotEmpty() || state.isRunning)) return
+            if (state != null && (state.isRunning || hasSubmittedContent(state))) return
             provisionalSessions.remove(id)
             backgroundDrafts.remove(id)
             observers.remove(id)?.cancel()
@@ -729,6 +782,7 @@ class AppCoordinator(val runtime: ContainerRuntime, val pool: OmpProcessPool, va
         saveProperties(File(dataDir, "appearance.properties"), p)
     }
     private fun persistSessions() = synchronized(persistenceLock) {
+        if (!sessionIndexReadable) return@synchronized
         val p = Properties()
         val current = records.value.filterNot { it.id in provisionalSessions }
         p["ids"] = current.joinToString(",") { it.id }
@@ -737,7 +791,7 @@ class AppCoordinator(val runtime: ContainerRuntime, val pool: OmpProcessPool, va
             p["${r.id}.pinned"] = r.pinned.toString(); p["${r.id}.archived"] = r.archived.toString(); p["${r.id}.updated"] = r.updatedAt.toString()
             p["${r.id}.titleSource"] = r.titleSource.name
         }
-        saveProperties(File(dataDir, "sessions.properties"), p)
+        replaceHostFileDurably(sessionIndex) { target -> target.outputStream().use { p.store(it, "WawLink") } }
     }
     private fun saveProperties(file: File, properties: Properties) = synchronized(persistenceLock) {
         val temp = File(file.parentFile, "${file.name}.tmp")

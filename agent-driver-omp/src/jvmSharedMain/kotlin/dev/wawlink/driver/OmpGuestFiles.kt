@@ -200,8 +200,9 @@ internal class OmpFileSession(
     suspend fun version(path: String): String = request("version", mapOf("path" to path)).jsonPrimitive.content
     private fun entry(value: JsonObject) = OmpGuestEntry(value["name"]!!.jsonPrimitive.content, value["directory"]!!.jsonPrimitive.boolean,
         value["regular"]!!.jsonPrimitive.boolean, value["size"]!!.jsonPrimitive.long, value["modified"]!!.jsonPrimitive.long)
-    private suspend fun read(path: String, consume: suspend (ByteArray) -> Unit): Boolean {
-        val token = request("readOpen", mapOf("path" to path)).takeUnless { it is JsonNull }?.jsonPrimitive?.content ?: return false
+    private suspend fun read(path: String, singleLink: Boolean = false, consume: suspend (ByteArray) -> Unit): Boolean {
+        val arguments = if (singleLink) mapOf("path" to path, "singleLink" to true) else mapOf("path" to path)
+        val token = request("readOpen", arguments).takeUnless { it is JsonNull }?.jsonPrimitive?.content ?: return false
         var failure: Throwable? = null
         try {
             while (true) {
@@ -212,7 +213,7 @@ internal class OmpFileSession(
         finally { cleanup("readClose", token, failure) }
         return true
     }
-    suspend fun copyTo(path: String, output: java.io.OutputStream): Boolean = read(path) { output.write(it) }
+    suspend fun copyTo(path: String, output: java.io.OutputStream, singleLink: Boolean = false): Boolean = read(path, singleLink) { output.write(it) }
 
     suspend fun readBytes(path: String, maxBytes: Int = Int.MAX_VALUE): ByteArray? {
         val bytes = ByteArrayOutputStream()

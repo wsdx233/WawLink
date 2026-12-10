@@ -59,14 +59,16 @@ async function mkdirs(path) {
 }
 function entry(path, st) { return { name: basename(path), directory: st.isDirectory(), regular: st.isFile(), size: st.size, modified: Math.trunc(st.mtimeMs) }; }
 function identity(st) { return st ? `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}` : ''; }
-async function readHandle(path) {
+async function readHandle(path, singleLink = false) {
   const st = await checked(path, true);
   if (!st) return null;
   if (!st.isFile()) fail('EISDIR', path);
-  const fd = await fs.open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  if (singleLink && st.nlink !== 1) fail('EPERM', path);
+  const fd = await fs.open(path, constants.O_RDONLY | constants.O_NOFOLLOW | (singleLink ? constants.O_NONBLOCK : 0));
   try {
     const opened = await fd.stat();
     if (!opened.isFile() || opened.dev !== st.dev || opened.ino !== st.ino) fail('ESTALE', path);
+    if (singleLink && opened.nlink !== 1) fail('EPERM', path);
     return fd;
   } catch (e) { await fd.close(); throw e; }
 }
@@ -205,7 +207,7 @@ async function dispatch(op, args, signal) {
     case 'mkdirs': await mkdirs(path); return true;
     case 'version': return version(path);
     case 'readOpen': {
-      const fd = await readHandle(path); if (!fd) return null;
+      const fd = await readHandle(path, args.singleLink === true); if (!fd) return null;
       const token = randomUUID(); handles.set(token, { fd, path, offset: 0 }); return token;
     }
     case 'readChunk': {

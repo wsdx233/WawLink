@@ -6,6 +6,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.security.MessageDigest
 import kotlin.test.*
 import kotlinx.coroutines.*
 
@@ -89,6 +90,34 @@ class SessionDraftStoreTest {
                 assertNull(store.load("provisional"))
                 assertNull(store.load("durable"))
             }
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun interruptedDraftFilesDoNotBlockNewDraftsOrLeakTheirContent(): Unit = runBlocking {
+        val directory = Files.createTempDirectory("wawlink-drafts-damaged-").toFile()
+        val drafts = directory.resolve("drafts").apply { mkdir() }
+        fun file(id: String) = drafts.resolve(MessageDigest.getInstance("SHA-256").digest(id.toByteArray())
+            .joinToString("") { "%02x".format(it) } + ".json")
+        val damaged = "{\"text\":\"私有未发送文字"
+        val errors = mutableListOf<Throwable>()
+        try {
+            file("empty").writeText("")
+            file("damaged").writeText(damaged)
+            SessionDraftStore(directory, { true }, errors::add).use { store ->
+                assertNull(store.load("empty"))
+                assertNull(store.load("damaged"))
+                assertNull(store.load("damaged"))
+                assertFalse(file("empty").exists())
+                assertFalse(file("damaged").exists())
+                assertFalse(errors.single().stackTraceToString().contains("私有未发送文字"))
+                assertEquals(damaged, drafts.listFiles()!!.single().readText())
+                store.update("damaged", RestoredSessionPrompt("新草稿"))
+            }
+            SessionDraftStore(directory, { true }, errors::add).use { store ->
+                assertEquals(RestoredSessionPrompt("新草稿"), store.load("damaged"))
+                store.discard("damaged")
+            }
+            assertTrue(drafts.listFiles()!!.isEmpty())
         } finally { directory.deleteRecursively() }
     }
 }
