@@ -36,7 +36,7 @@
       "../Sora-0.23.6-LGPL-2.1.txt",
       "licenses/TM4E-EPL-2.0.txt"
     ],
-    "notice": "Unmodified Sora TextMate module includes TM4E under EPL-2.0, initially adapted from Microsoft vscode-textmate (MIT). Full MIT text and Microsoft copyright are retained in VSCode-LICENSE.txt; TM4E source headers retained in the published artifact/source. Joni/jcodings transitive dependencies are MIT, SnakeYAML Engine Apache-2.0, Gson Apache-2.0; Gradle resolves the original published artifacts.",
+    "notice": "Sora TextMate includes TM4E under EPL-2.0, initially adapted from Microsoft vscode-textmate (MIT). Full MIT text and Microsoft copyright are retained in VSCode-LICENSE.txt; TM4E source headers are retained upstream. WawLink's agent-ui/build.gradle.kts applies a literal-capture patch to RegexSource.replaceCaptures; Joni/jcodings (MIT), SnakeYAML Engine (Apache-2.0), Gson (Apache-2.0), and the bundled grammars are unchanged.",
     "transitiveDependencies": [
       {
         "dependency": "com.google.code.gson:gson:2.13.1",

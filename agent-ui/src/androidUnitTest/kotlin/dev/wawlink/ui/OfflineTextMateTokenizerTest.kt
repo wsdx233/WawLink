@@ -45,6 +45,19 @@ class OfflineTextMateTokenizerTest {
         assertScope(tokens, text, "div", "entity.name.tag")
     }
 
+    @Test fun htmlAttributeScopesKeepCapturedDollarsAndBackslashesLiteral() = runBlocking {
+        val names = listOf("\$foo", "\$1", "custom\\")
+        val text = "<div ${names.joinToString(" ") { "$it=\"value\"" }}></div>\n<script>const answer = 42;</script>"
+        val lexer = tokenizer()
+        val tokens = lexer.tokenize("html", text)
+        for (name in names) assertScope(tokens, text, name, "meta.attribute.unrecognized.$name.html")
+
+        val highlighted = lexer.highlight("html", text)
+        assertEquals(text, highlighted.text)
+        fun colorAt(needle: String) = highlighted.spanStyles.lastOrNull { text.indexOf(needle) in it.start until it.end }?.item?.color
+        assertNotEquals(colorAt("const"), colorAt("42"), "Highlighting must continue after the literal attributes")
+    }
+
     @Test fun multilineStringsCommentsAndTemplateInterpolationKeepState() {
         val examples = listOf(
             Triple("python", "value = \"\"\"first\nsecond\"\"\"\nprint(value)", "second"),

@@ -1,5 +1,5 @@
 {
-  "description": "Unmodified Maven dependencies used by readonly code viewers; exact upstream license texts retained verbatim.",
+  "description": "Dependencies used by code viewers; exact upstream license texts retained verbatim.",
   "dependencies": [
     {
       "dependency": "io.github.Rosemoe.sora-editor:editor:0.23.6",
@@ -14,7 +14,7 @@
       "licenseFile": "Sora-0.23.6-LGPL-2.1.txt",
       "completeSource": "https://github.com/Rosemoe/sora-editor/archive/b1777d0d465b42515739ffe529b4ec1634ac2175.tar.gz",
       "resourcesAndFullLicenses": "textmate/provenance.json",
-      "modifications": "none; consumed as Maven dependency; per-document registry adapter loads bundled grammars"
+      "modifications": "agent-ui/build.gradle.kts patches the Maven artifact's TM4E RegexSource.replaceCaptures to call Matcher.quoteReplacement on the replacement argument; bundled grammars are unchanged."
     },
     {
       "dependency": "com.fifesoft:rsyntaxtextarea:3.6.0",
@@ -25,5 +25,5 @@
       "modifications": "none; consumed as Maven dependency"
     }
   ],
-  "soraNotice": "sora-editor Copyright (C) 2020-2024 Rosemoe; LGPL-2.1-or-later. Complete tagged source is available at the recorded completeSource URL. WawLink source and Gradle build enable replacing and relinking this unmodified dependency."
+  "soraNotice": "sora-editor Copyright (C) 2020-2024 Rosemoe; LGPL-2.1-or-later. The recorded upstream source and WawLink's Gradle build provide the source and patch for replacing and relinking the dependency."
 }
